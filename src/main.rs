@@ -513,16 +513,19 @@ fn queue_query_ok(
     pk.verify(&queue_mail::query_message(queue_id, ts, nonce), sig)
 }
 
+/// `false` — канал ответа уже закрыт и ответ не ушёл. Ящик и очередь
+/// возвращают снятую пачку через [`undo_box`].
 fn send_rr_response(
     swarm: &mut libp2p::Swarm<BootBehaviour>,
     channel: libp2p::request_response::ResponseChannel<rr_codec::WireMsg>,
     cbor: bool,
     packet: V1Packet,
-) {
-    let _ = swarm.behaviour_mut().request_response.send_response(
-        channel,
-        rr_codec::WireMsg { packet, cbor },
-    );
+) -> bool {
+    swarm
+        .behaviour_mut()
+        .request_response
+        .send_response(channel, rr_codec::WireMsg { packet, cbor })
+        .is_ok()
 }
 
 struct BoxEffect {
@@ -834,7 +837,24 @@ fn dispatch_mail(
                 tracing::debug!("relay: mail frame produced no response");
                 return;
             };
-            send_rr_response(swarm, channel, cbor, effect.response);
+            let BoxEffect {
+                response,
+                restore_queue,
+                restore_legacy,
+            } = effect;
+            if !send_rr_response(swarm, channel, cbor, response) {
+                // Пачка уже снята с ящика/очереди. Без ответа клиент её не
+                // получит и на следующий запрос увидит `Ack` — вернуть.
+                tracing::debug!("relay: response channel closed, mail batch restored");
+                undo_box(
+                    mail,
+                    BoxEffect {
+                        response: V1Packet::Ack,
+                        restore_queue,
+                        restore_legacy,
+                    },
+                );
+            }
         }
         V1Packet::PrekeyPut {
             peer_id,
