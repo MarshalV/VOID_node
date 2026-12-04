@@ -59,6 +59,15 @@ DATA_DIR="${DATA_DIR:-$(detect_data_dir || true)}"
 [ -d "$DATA_DIR" ] || die "нет каталога данных $DATA_DIR"
 LOG_FILE="$DATA_DIR/node.log"
 
+# Нода молча генерирует новую identity, если файла нет, — и тогда у неё
+# другой PeerId, к которому клиенты подключиться не могут.
+if [ ! -f "$DATA_DIR/bootstrap_peer.key" ] && [ "${ALLOW_NEW_IDENTITY:-0}" != "1" ]; then
+    die "нет $DATA_DIR/bootstrap_peer.key — нода поднялась бы с НОВЫМ PeerId.
+     Проверьте DATA_DIR (ключ лежит там, где нода работала раньше:
+     /opt/void-bootstrap-node/data или /var/lib/void-node).
+     Осознанно: ALLOW_NEW_IDENTITY=1"
+fi
+
 # ─── systemd ─────────────────────────────────────────────────────────────────
 systemd_usable() {
     command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || return 1
@@ -175,6 +184,34 @@ else
         die "нода упала при старте"
     fi
     log "запущена, pid $NEW_PID, лог $LOG_FILE"
-    echo "--- стартовые строки ---"
-    grep -Ei "listen|peer ?id|seed|prekey|error|warn" "$LOG_FILE" | tail -n 20 || true
 fi
+
+# ─── 4. Проверка ─────────────────────────────────────────────────────────────
+if [ "$SYSTEMD" = "1" ]; then
+    START_LOG="$(journalctl -u "$UNIT" -n 200 --no-pager 2>/dev/null || true)"
+else
+    START_LOG="$(tail -n 200 "$LOG_FILE" 2>/dev/null || true)"
+fi
+
+PEER_ID="$(printf '%s\n' "$START_LOG" | grep -oE '12D3Koo[A-Za-z0-9]+' | head -n1)"
+EXPECTED_PEER_ID="${EXPECTED_PEER_ID:-12D3KooWCAH8ykDMThNRRVLAM6LnuVrJeoZrQADzHC2x6ddhZxyG}"
+if [ -z "$PEER_ID" ]; then
+    warn "PeerId в логе не найден — нода может быть ещё не готова"
+elif [ "$PEER_ID" = "$EXPECTED_PEER_ID" ]; then
+    log "PeerId $PEER_ID — совпадает с ожидаемым"
+else
+    warn "PeerId $PEER_ID ≠ ожидаемый $EXPECTED_PEER_ID — клиенты к такой ноде не подключатся (не тот DATA_DIR/ключ?)"
+fi
+
+if command -v ss >/dev/null 2>&1; then
+    for p in "${LISTEN_PORT:-4001}" "${SEED_PORT:-4010}"; do
+        if ss -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then
+            log "порт $p слушается"
+        else
+            warn "порт $p НЕ слушается"
+        fi
+    done
+fi
+
+echo "--- стартовые строки ---"
+printf '%s\n' "$START_LOG" | grep -Ei "peer ?id|listen|seed|prekey|error|warn" | tail -n 20 || true
