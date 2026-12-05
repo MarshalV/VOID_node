@@ -142,6 +142,41 @@ impl PrekeyDir {
         self.save().is_ok()
     }
 
+    /// Read-only lookup for owner self-check: verifies stored key without burning an OPK.
+    pub(crate) fn peek(&mut self, peer: &str, now: u64) -> Option<PrekeyOfferOut> {
+        let expired = self
+            .records
+            .get(peer)
+            .is_some_and(|rec| rec.not_after <= now);
+        if expired {
+            self.records.remove(peer);
+            let _ = self.save();
+            return None;
+        }
+        let rec = self.records.get(peer)?;
+        let spk = if rec.kem_ek.len() == KEM_EK_LEN {
+            let mut ek = [0u8; KEM_EK_LEN];
+            ek.copy_from_slice(&rec.kem_ek);
+            offline_mail::SignedPrekey {
+                pk: rec.pk,
+                not_after: rec.not_after,
+                kem_ek: ek,
+            }
+        } else {
+            offline_mail::SignedPrekey::x25519(rec.pk, rec.not_after)
+        };
+        if !offline_mail::prekey_is_sealable(spk, now) {
+            return None;
+        }
+        Some(PrekeyOfferOut {
+            public_key: rec.pk,
+            not_after: rec.not_after,
+            sig: rec.sig.clone(),
+            opk: rec.opks.first().cloned(),
+            kem_ek: rec.kem_ek.clone(),
+        })
+    }
+
     /// Remove one one-time key and persist that removal before it is returned.
     pub(crate) fn take(&mut self, peer: &str, now: u64) -> Option<PrekeyOfferOut> {
         let expired = self
@@ -396,6 +431,32 @@ mod tests {
         ));
         assert!(store.take(&peer, now + 11).is_none());
         assert!(store.records.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peek_does_not_burn_opk() {
+        let dir = std::env::temp_dir().join(format!("void-prekeys-peek-{}", std::process::id()));
+        let (mut store, kp, peer) = fresh(&dir);
+        let now = offline_mail::prekey_unix_now();
+        let owner = kp.public().to_peer_id();
+        let published = encode_signed_prekey(&kp, &owner, &[4u8; 32], now + 3600).unwrap();
+        assert!(store.put(
+            &peer,
+            published.pk,
+            published.not_after,
+            published.sig,
+            &[],
+            vec![opk(&kp, 7)],
+            now,
+        ));
+        let p1 = store.peek(&peer, now).unwrap();
+        assert_eq!(p1.opk.unwrap().id, [7u8; 16]);
+        let p2 = store.peek(&peer, now).unwrap();
+        assert_eq!(p2.opk.unwrap().id, [7u8; 16]);
+        let taken = store.take(&peer, now).unwrap();
+        assert_eq!(taken.opk.unwrap().id, [7u8; 16]);
+        assert!(store.peek(&peer, now).unwrap().opk.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

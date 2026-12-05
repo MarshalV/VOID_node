@@ -286,6 +286,81 @@ fn addr_is_quic(ma: &Multiaddr) -> bool {
     ma.to_string().contains("quic")
 }
 
+/// Publicly routable unicast address (excludes loopback, unspecified, RFC1918 LAN,
+/// link-local, CGNAT 100.64.0.0/10, IPv6 ULA/link-local).
+fn addr_is_public_routable(ma: &Multiaddr) -> bool {
+    for p in ma.iter() {
+        match p {
+            Protocol::Ip4(v4) => {
+                let o = v4.octets();
+                let cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+                let non_public = v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_multicast()
+                    || cgnat;
+                return !non_public;
+            }
+            Protocol::Ip6(v6) => {
+                let s = v6.segments();
+                let ula = (s[0] & 0xfe00) == 0xfc00;
+                let link_local = (s[0] & 0xffc0) == 0xfe80;
+                let non_public = v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || ula
+                    || link_local;
+                return !non_public;
+            }
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Register our public TCP multiaddr as a swarm external address so libp2p-relay
+/// includes it in Hop reservations (otherwise clients get NoAddressesInReservation).
+fn sync_external_addrs(
+    swarm: &mut libp2p::Swarm<BootBehaviour>,
+    host: &str,
+    libp2p_port: u16,
+) {
+    let host = host.trim();
+    if host.is_empty() || libp2p_port == 0 {
+        return;
+    }
+    let host_part = if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        format!("/ip4/{host}")
+    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("/ip6/{host}")
+    } else {
+        format!("/dns4/{host}")
+    };
+    if let Ok(ma) = format!("{host_part}/tcp/{libp2p_port}").parse::<Multiaddr>() {
+        if addr_is_public_routable(&ma) {
+            swarm.add_external_address(ma);
+        }
+    }
+}
+
+/// Derive our public TCP external address from a peer's Identify `observed_addr`
+/// when behind cloud NAT and `PUBLIC_HOST` is not configured.
+fn external_addr_from_observed(observed: &Multiaddr, libp2p_port: u16) -> Option<Multiaddr> {
+    if libp2p_port == 0 || !addr_is_public_routable(observed) || addr_is_quic(observed) {
+        return None;
+    }
+    let ip_part = observed.iter().find_map(|p| match p {
+        Protocol::Ip4(v4) => Some(format!("/ip4/{v4}")),
+        Protocol::Ip6(v6) => Some(format!("/ip6/{v6}")),
+        _ => None,
+    })?;
+    format!("{ip_part}/tcp/{libp2p_port}").parse().ok()
+}
+
 fn remember_onion_peer(
     dir: &mut HashMap<PeerId, OnionPeer>,
     peer: PeerId,
@@ -866,7 +941,7 @@ fn dispatch_mail(
         } => {
             let owner_ok = peer_id.parse::<PeerId>().ok() == Some(peer);
             let now = void_envelope::offline_mail::prekey_unix_now();
-            if owner_ok
+            let stored = owner_ok
                 && prekeys.put(
                     &peer_id,
                     public_key,
@@ -875,18 +950,26 @@ fn dispatch_mail(
                     &kem_ek,
                     opks,
                     now,
-                )
-            {
+                );
+            let response = if stored {
                 tracing::debug!("relay: prekey stored");
+                V1Packet::Ack
             } else {
-                tracing::debug!("relay: prekey put rejected");
-            }
-            send_rr_response(swarm, channel, cbor, V1Packet::Ack);
+                tracing::warn!(owner_ok, "relay: prekey put rejected");
+                V1Packet::QueueDeliver { blobs: Vec::new() }
+            };
+            send_rr_response(swarm, channel, cbor, response);
         }
         V1Packet::PrekeyGet { peer_id } => {
             let now = void_envelope::offline_mail::prekey_unix_now();
-            let response = if let Some(parts) = prekeys.take(&peer_id, now) {
-                tracing::debug!("relay: prekey hit");
+            let is_self = peer_id.parse::<PeerId>().ok() == Some(peer);
+            let offer = if is_self {
+                prekeys.peek(&peer_id, now)
+            } else {
+                prekeys.take(&peer_id, now)
+            };
+            let response = if let Some(parts) = offer {
+                tracing::debug!(is_self, "relay: prekey hit");
                 V1Packet::PrekeyOffer {
                     peer_id,
                     public_key: parts.public_key,
@@ -896,7 +979,7 @@ fn dispatch_mail(
                     kem_ek: parts.kem_ek,
                 }
             } else {
-                tracing::debug!("relay: prekey miss");
+                tracing::debug!(is_self, "relay: prekey miss");
                 V1Packet::Ack
             };
             send_rr_response(swarm, channel, cbor, response);
@@ -1334,6 +1417,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Err(e) = swarm.listen_on(quic_addr) {
         tracing::warn!("QUIC failed on {}: {:?}", libp2p_port, e);
     }
+    {
+        let r = app_state.reach.read().await;
+        sync_external_addrs(&mut swarm, &r.host, r.libp2p_port);
+    }
 
     // ---------- seed exchange (encrypted) ----------
     if answer.is_empty() {
@@ -1542,6 +1629,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         "reachability updated: host={} libp2p={} seed={} ({})",
                         fresh.host, fresh.libp2p_port, fresh.seed_port, fresh.source
                     );
+                    sync_external_addrs(&mut swarm, &fresh.host, fresh.libp2p_port);
                     *w = fresh;
                 }
             }
@@ -1565,6 +1653,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         if !listen_addrs.contains(&address) {
                             listen_addrs.push(address.clone());
                         }
+                        if !addr_is_quic(&address) && addr_is_public_routable(&address) {
+                            swarm.add_external_address(address.clone());
+                        }
                         tracing::info!(%address, "listening");
                     }
                     SwarmEvent::ConnectionEstablished { .. } => {
@@ -1581,13 +1672,25 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     SwarmEvent::Behaviour(BootBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
                         tracing::debug!("identify received");
                         identified.insert(peer_id);
+                        if swarm.external_addresses().next().is_none() {
+                            if let Some(ext) =
+                                external_addr_from_observed(&info.observed_addr, libp2p_port)
+                            {
+                                tracing::info!(%ext, "external address learned from Identify");
+                                swarm.add_external_address(ext);
+                            }
+                        }
                         if crate::onion::agent_announces_cbor(&info.agent_version) {
                             cbor_peers.insert(peer_id);
                         }
                         flush_pending_onion(&mut swarm, &mut pending_onion, peer_id, &cbor_peers);
                         let listen_copy = info.listen_addrs.clone();
                         for addr in info.listen_addrs {
-                            swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                            if addr_is_public_routable(&addr)
+                                || addr.to_string().contains("p2p-circuit")
+                            {
+                                swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                            }
                             if let Some(port) = tcp_port_from_multiaddr(&addr) {
                                 let pid_b58 = peer_id.to_base58();
                                 reconnect_state
@@ -1790,4 +1893,49 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     seed_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod node_net_tests {
+    use super::*;
+
+    #[test]
+    fn public_routable_filters_private_loopback_and_cgnat() {
+        let bad = [
+            "/ip4/127.0.0.1/tcp/50001",
+            "/ip4/192.168.31.153/tcp/50001",
+            "/ip4/172.17.112.1/tcp/50001",
+            "/ip4/10.0.0.5/tcp/4001",
+            "/ip4/100.64.0.1/tcp/4001",
+            "/ip4/169.254.1.1/tcp/4001",
+            "/ip4/0.0.0.0/tcp/4001",
+            "/ip6/::1/tcp/50001",
+            "/ip6/fe80::1/tcp/50001",
+            "/ip6/fc00::1/tcp/50001",
+        ];
+        for s in bad {
+            let ma: Multiaddr = s.parse().unwrap();
+            assert!(!addr_is_public_routable(&ma), "expected non-public: {s}");
+        }
+        let good = [
+            "/ip4/147.78.64.22/tcp/4001",
+            "/ip4/157.22.192.234/tcp/4001",
+            "/dns4/node.example.com/tcp/4001",
+        ];
+        for s in good {
+            let ma: Multiaddr = s.parse().unwrap();
+            assert!(addr_is_public_routable(&ma), "expected public: {s}");
+        }
+    }
+
+    #[test]
+    fn external_addr_from_observed_rewrites_port_and_skips_lan() {
+        let obs: Multiaddr = "/ip4/147.78.64.22/tcp/54321".parse().unwrap();
+        assert_eq!(
+            external_addr_from_observed(&obs, 4001).unwrap().to_string(),
+            "/ip4/147.78.64.22/tcp/4001"
+        );
+        let lan: Multiaddr = "/ip4/192.168.31.153/tcp/50001".parse().unwrap();
+        assert!(external_addr_from_observed(&lan, 4001).is_none());
+    }
 }
