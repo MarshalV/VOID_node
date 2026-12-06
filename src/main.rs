@@ -68,7 +68,7 @@ const IDENTITY_FILE: &str = "bootstrap_peer.key";
 const NODES_FILE: &str = "known_nodes.json";
 const LANG_FILE: &str = "void.lang";
 const IDENTIFY_PROTOCOL_VERSION: &str = "/void/v1";
-const IDENTIFY_AGENT_VERSION: &str = "void-bootstrap-node/0.4";
+const IDENTIFY_AGENT_VERSION: &str = seed_protocol::AGENT_VERSION;
 const CHAT_PROTOCOL: &str = "/void/chat/1.0.0";
 
 fn load_or_create_keypair(path: &Path) -> Result<identity::Keypair, Box<dyn Error + Send + Sync>> {

@@ -33,6 +33,7 @@
 // Each AEAD payload is authenticated with aad = "VOID-SEED/v1".
 
 use anyhow::{anyhow, bail, Context, Result};
+use bincode::Options;
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Key as AeadKey, Nonce,
@@ -48,8 +49,8 @@ use zeroize::Zeroize;
 
 pub const PROTOCOL_VERSION: &str = "/void-seed/v1";
 pub const VOID_IDENTIFY_VERSION: &str = "/void/v1";
-/// Agent version строка в seed-протоколе. Должна совпадать с IDENTIFY_AGENT_VERSION в main.rs.
-pub const AGENT_VERSION: &str = "void-bootstrap-node/0.3";
+/// Agent version строка в seed-протоколе. Совпадает с IDENTIFY_AGENT_VERSION в main.rs.
+pub const AGENT_VERSION: &str = "void-bootstrap-node/0.4";
 
 /// Hard cap on a single wire frame (DoS guard).
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -76,14 +77,12 @@ pub struct SeedEntry {
     pub last_seen: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SeedRequest {
     Exchange { offer: Vec<SeedEntry>, want_max: u32 },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SeedResponse {
     Peers { peers: Vec<SeedEntry> },
     Error { message: String },
@@ -259,6 +258,15 @@ pub fn encode_seed_delivery(
     .context("encode seed delivery")
 }
 
+fn bincode_deserialize_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_FRAME as u64)
+        .deserialize(bytes)
+        .map_err(Into::into)
+}
+
 pub fn open_seed_delivery(
     bytes: &[u8],
     server_ed: &[u8; 32],
@@ -267,7 +275,8 @@ pub fn open_seed_delivery(
     server_peer: &[u8],
     client_peer: &[u8],
 ) -> Result<SeedResponse> {
-    let delivery: SeedDelivery = bincode::deserialize(bytes).context("msg4 deserialize")?;
+    let delivery: SeedDelivery =
+        bincode_deserialize_bounded(bytes).context("msg4 deserialize")?;
     let vk = VerifyingKey::from_bytes(server_ed).map_err(|_| anyhow!("server ed25519"))?;
     let sig = Signature::from_slice(&delivery.confirm_sig).map_err(|_| anyhow!("confirm sig"))?;
     let ctx = both_context(e_c, e_s, server_peer, client_peer, delivery.confirm_ts);
@@ -419,7 +428,7 @@ where
     let m3_pt = cipher2
         .decrypt(&nonce(0), Payload { msg: &m3, aad: PROTOCOL_VERSION.as_bytes() })
         .map_err(|e| anyhow!("decrypt msg3 (peer is not a VOID seed or has a different key): {e}"))?;
-    let cmsg: ClientMsg = bincode::deserialize(&m3_pt).context("msg3 deserialize")?;
+    let cmsg: ClientMsg = bincode_deserialize_bounded(&m3_pt).context("msg3 deserialize")?;
     let own_peer = kp.public().to_peer_id().to_bytes();
     let peer_id_b58 = verify_auth(
         &cmsg.auth,
@@ -430,11 +439,12 @@ where
     )
     .context("client auth failed")?;
 
+    // msg3 уже использовал (k2, nonce=0); msg4 и последующие ответы сервера идут с n=1, 2, ...
     let session = Session {
         key: k2,
         peer_id_b58,
         recv_counter: 1,
-        send_counter: 0,
+        send_counter: 1,
     };
 
     Ok(ServerHandshakeResult {
@@ -481,7 +491,8 @@ where
     let auth_s_bytes = cipher1
         .decrypt(&nonce(0), Payload { msg: ct1, aad: PROTOCOL_VERSION.as_bytes() })
         .map_err(|e| anyhow!("decrypt msg2 (peer is not a VOID seed): {e}"))?;
-    let auth_s: AuthPayload = bincode::deserialize(&auth_s_bytes).context("msg2 deserialize")?;
+    let auth_s: AuthPayload =
+        bincode_deserialize_bounded(&auth_s_bytes).context("msg2 deserialize")?;
     let peer_id_b58 = verify_auth(&auth_s, "s", &e_c_pub_bytes, &e_s_pub_bytes, None)
         .context("server auth failed")?;
 
@@ -515,4 +526,108 @@ where
     .context("seed confirm")?;
 
     Ok(ClientExchangeResult { peer_auth: auth_s, response, peer_id_b58 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_handshake_and_delivery_roundtrip() {
+        let server_kp = identity::Keypair::generate_ed25519();
+        let client_kp = identity::Keypair::generate_ed25519();
+        let expected_server_pid = server_kp.public().to_peer_id().to_base58();
+        let expected_client_pid = client_kp.public().to_peer_id().to_base58();
+
+        let offered = vec![SeedEntry {
+            host: "198.51.100.10".into(),
+            seed_port: 4010,
+            libp2p_port: 4001,
+            peer_id_b58: expected_client_pid.clone(),
+            last_seen: 1_700_000_000,
+        }];
+        let returned = vec![SeedEntry {
+            host: "203.0.113.20".into(),
+            seed_port: 4010,
+            libp2p_port: 4001,
+            peer_id_b58: expected_server_pid.clone(),
+            last_seen: 1_700_000_001,
+        }];
+
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+
+        let srv_kp = server_kp.clone();
+        let srv_returned = returned.clone();
+        let server_task = tokio::spawn(async move {
+            let mut hs = server_handshake(&mut server_stream, &srv_kp).await?;
+            assert_eq!(hs.session.peer_id_b58, expected_client_pid);
+            assert_eq!(hs.session.send_counter, 1);
+            let pt = encode_seed_delivery(
+                &srv_kp,
+                &hs.e_c,
+                &hs.e_s,
+                &hs.client_peer,
+                SeedResponse::Peers { peers: srv_returned },
+            )?;
+            let ct = hs.session.encrypt(&pt)?;
+            write_frame(&mut server_stream, &ct).await?;
+            Ok::<SeedRequest, anyhow::Error>(hs.request)
+        });
+
+        let req = SeedRequest::Exchange {
+            offer: offered.clone(),
+            want_max: 64,
+        };
+        let cli_res = client_exchange(&mut client_stream, &client_kp, req.clone())
+            .await
+            .expect("client_exchange must succeed");
+        let srv_req = server_task.await.unwrap().expect("server_handshake must succeed");
+
+        assert_eq!(srv_req, req);
+        assert_eq!(cli_res.peer_id_b58, expected_server_pid);
+        assert_eq!(cli_res.peer_auth.agent_version, AGENT_VERSION);
+        assert_eq!(cli_res.response, SeedResponse::Peers { peers: returned });
+    }
+
+    #[tokio::test]
+    async fn error_response_roundtrip() {
+        let server_kp = identity::Keypair::generate_ed25519();
+        let client_kp = identity::Keypair::generate_ed25519();
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+
+        let srv_kp = server_kp.clone();
+        let server_task = tokio::spawn(async move {
+            let mut hs = server_handshake(&mut server_stream, &srv_kp).await?;
+            let pt = encode_seed_delivery(
+                &srv_kp,
+                &hs.e_c,
+                &hs.e_s,
+                &hs.client_peer,
+                SeedResponse::Error {
+                    message: "busy".into(),
+                },
+            )?;
+            let ct = hs.session.encrypt(&pt)?;
+            write_frame(&mut server_stream, &ct).await?;
+            Ok::<(), anyhow::Error>(())
+        });
+
+        let res = client_exchange(
+            &mut client_stream,
+            &client_kp,
+            SeedRequest::Exchange {
+                offer: Vec::new(),
+                want_max: 16,
+            },
+        )
+        .await
+        .expect("error response roundtrip");
+        server_task.await.unwrap().unwrap();
+        assert_eq!(
+            res.response,
+            SeedResponse::Error {
+                message: "busy".into()
+            }
+        );
+    }
 }

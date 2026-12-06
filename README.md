@@ -1,8 +1,7 @@
 # VOID bootstrap / DNS-Seed node
 
-No web UI. The Rust crate version is 0.3.0. libp2p Identify advertises
-`void-bootstrap-node/0.4`. The encrypted seed handshake still puts
-`void-bootstrap-node/0.3` in `agent_version`. The node asks for a language,
+No web UI. The Rust crate version is 0.3.0. Both libp2p Identify and the
+encrypted seed handshake advertise `void-bootstrap-node/0.4`. The node asks for a language,
 then for a network entry point, and runs as:
 
 1. **libp2p bootstrap / relay** (`/void/v1` + `/void/kad/1.0.0`) — TCP/UDP **4001** by default.
@@ -130,7 +129,7 @@ it is your `PeerId` and the static Ed25519 key for the seed protocol.
 - Authentication: the static `Ed25519` key (same as the libp2p `PeerId`)
   on both sides signs `"/void-seed/v1|<dir>|e_c||e_s||own PeerId||timestamp"`;
   the client also appends the server PeerId. Timestamp is checked with a ±5 min window.
-  `agent_version` inside that AEAD is `void-bootstrap-node/0.3`. Identify uses `/0.4`.
+  `agent_version` inside that AEAD is `void-bootstrap-node/0.4` (same constant as Identify).
   `protocol_version = "/void/v1"` inside AEAD is a version marker, not access
   control: any running instance of this program can produce it. An old node
   will not complete handshake with this signature.
