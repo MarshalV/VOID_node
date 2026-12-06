@@ -12,7 +12,7 @@ then for a network entry point, and runs as:
 
 Seed exchange between nodes is inside AEAD (Ed25519 + PFS). **Client** libp2p traffic (Identify, Circuit Relay, mailbox) is a different layer: chat content is E2EE, routing metadata the node **does see**. This is not anonymous routing and not Tor.
 
-One such node is the normal mode for VOID (discovery, NAT, relay, mailbox). On Circuit Relay it still sees the Alice ↔ Bob pair. The mailbox does not. Onion across several independent operators is a separate path, see below.
+One such node is the normal mode for VOID (discovery, NAT, relay, mailbox). On Circuit Relay it still sees the Alice ↔ Bob pair. Contact queues do not expose the recipient PeerId (the legacy PeerId slot still names the recipient when used). Onion across several independent operators is a separate path, see below.
 
 ---
 
@@ -50,7 +50,9 @@ not a TTY. The join prompt comes after the banner (English locale shown):
 PeerId:       12D3KooW...
 libp2p port:  4001 (env LISTEN_PORT)
 seed  port:   4010 (env SEED_PORT)
+public host:  <host>            # shown when configured or discovered
 known nodes:  0 (loaded from known_nodes.json)
+onion pk:     <64 hex>
 
 Enter IP[:port] of another VOID node to join the network
   (Enter — isolated network; default port 4010):
@@ -96,9 +98,10 @@ it is your `PeerId` and the static Ed25519 key for the seed protocol.
 | `PUBLIC_HOST` | — | Public host/IP for clients (optional; CloudPub/UPnP may fill it in) |
 | `PUBLIC_LIBP2P_PORT` | — | External libp2p TCP port if it differs from `LISTEN_PORT` |
 | `PUBLIC_SEED_PORT` | — | External seed TCP port if it differs from `SEED_PORT` |
-| `AUTO_PORT_FORWARD` | `0` | `1` — request UPnP mapping of `LISTEN_PORT` and `SEED_PORT` |
-| `CLOUDPUB_CONFIG` | `~/.config/cloudpub/client.toml` | Path to CloudPub (`clo`) config |
-| `CLOUDPUB_AUTO_PUBLISH` | `0` | `1` — `clo register tcp …` + `clo run` for libp2p and seed |
+| `AUTO_PORT_FORWARD` | `0` | `1`/`true`/`yes`/`on` — request UPnP **TCP** mapping of `LISTEN_PORT` and `SEED_PORT` (3600 s lease; read-only UPnP gateway scan still runs when `0`) |
+| `CLOUDPUB_CONFIG` | auto-search | Path to CloudPub (`clo`) config; if unset, searches `~/.config/cloudpub/client.toml`, `%APPDATA%/cloudpub/client.toml`, `/etc/cloudpub/config.toml`, `C:/ProgramData/cloudpub/client.toml` |
+| `CLOUDPUB_AUTO_PUBLISH` | `0` | `1`/`true`/`yes`/`on` — `clo register tcp …` + `clo run` for libp2p and seed (`clo ls` / config discovery still runs when `0`) |
+| `VOID_OPERATOR` | — | Operator label advertised as `;op=<label>` in Identify (up to 32 bytes; `;` and control chars stripped) |
 | `RUST_LOG` | `info` | tracing log level. |
 | `VOID_LANG` | — | Startup language: `en`, `ru`, `ch`, or `fr`. Otherwise `void.lang`, then the prompt |
 
@@ -147,6 +150,11 @@ Line for `void-bootstrap.txt`:
 ```
 /ip4/<YOUR_PUBLIC_IP>/tcp/4001/p2p/<PEER_ID>
 ```
+
+## Linux packaging and deployment scripts
+
+- `scripts/build-linux-deb.sh` — builds the release binary and packages `dist/void-bootstrap-node_<version>_<arch>.deb` (installs `/usr/bin/void-bootstrap-node`, systemd unit `void-bootstrap-node.service`, user `voidnode`, `/etc/void-node/void-node.env`, and `/var/lib/void-node`). Supports `--build-only`, `--pack-only`, `TARGET` (e.g. `aarch64-unknown-linux-gnu`), and `DEB_ARCH`.
+- `scripts/deploy-node.sh` — builds (unless `--no-build`) and restarts the node via `systemctl` (when `void-bootstrap-node.service` is active and `USE_SYSTEMD=auto|1`) or `nohup` (writing `node.log` / `node.log.1` and `node.pid`). Configurable via `NODE_BIN`, `DATA_DIR`, `RUST_LOG` (default `debug`), `CARGO_OFFLINE`, `STOP_TIMEOUT`, `USE_SYSTEMD`, `INSTALL_BIN`, `ALLOW_NEW_IDENTITY`, and `EXPECTED_PEER_ID`.
 
 ## Running in the background (Windows)
 
@@ -205,7 +213,7 @@ A client with a live queue grant and TCP to this node does not send `OfflineMail
 | `QueueStore` log | `queue=<8 bytes hex> bucket=65536`. No recipient, no TCP peer |
 | Legacy PeerId slot | 7 days from accept. A store with no queue grant is inserted. The uploader PeerId is not stored |
 | One old `Store` frame | `Ack` when the letter is kept. An empty `OfflineMailboxDeliver` means the slot was refused |
-| Prekey | `PrekeyPut` is stored only when the Noise peer is the claimed owner and `void-envelope` accepts the signature, the expiry, and any one-time keys. At most 16 one-time keys. `PrekeyGet` removes one, erases it, and saves before the offer is returned. An empty pool still returns the signed prekey, with no one-time key. An id already handed out is not returned again. An expired signed prekey drops the rest of the pool |
+| Prekey | `PrekeyPut` is stored only when the Noise peer is the claimed owner and `void-envelope` accepts the signature, the expiry, and any one-time keys (at most 16; refused `PrekeyPut` / `CreateQueue` / `QueueStore` reply with an empty `QueueDeliver`). For another peer, `PrekeyGet` removes one OPK, erases it, and saves before returning `PrekeyOffer`; an empty OPK pool still returns the signed prekey with `opk = None`. When the owner queries their own `peer_id`, the node uses `peek` and does **not** burn an OPK. An id already handed out is not returned again; an expired signed prekey drops the rest of the pool |
 
 `relay_mailbox.bin` is encrypted with ChaCha20-Poly1305, key from `bootstrap_peer.key` (HKDF, `VOID_MAILBOX_v1`). The file label is `VRM3`; `VRM2` is still read. Queue slot names are `mailbox_slot` of the queue id in hex, not a PeerId. An operator who has `bootstrap_peer.key` can decrypt the file; someone who stole only the file cannot. After decryption a queue slot has the owner key, the write token, and the blobs — no recipient string.
 
@@ -215,7 +223,7 @@ Kademlia `put` on this node keeps a signed `/void/prekey/<PeerId>` whose expiry 
 
 ## Chat wire
 
-`/void/chat/1.0.0` carries the client's `V1Packet` from `void-frames` (Hello, queue, mailbox, prekey, onion, `Ack`). Request body at most 4 MiB, response at most 16 MiB. Field limits are the crate's. A frame this node does not serve closes the request and is not answered with `Ack`. The client already treats a mailbox `Ack` as a stored letter. `Hello` only records the CBOR bit. An inbound onion cell still gets a short `Ack`: the cell arrived.
+`/void/chat/1.0.0` carries the client's `V1Packet` from `void-frames` (Hello, queue, mailbox, prekey, onion, `Ack`). Request body at most 4 MiB, response at most 16 MiB. Field limits are the crate's. A frame this node does not serve (`Encrypted`, `DialBack`, `MailboxChallengeRequest`, etc.) closes the request and is not answered with `Ack`. The client already treats a mailbox `Ack` as a stored letter. `Hello` only records the CBOR bit and closes without `Ack`. An inbound onion packet (`Onion`, `Onion2`, `OnionDrop`) gets a short `Ack`.
 
 The node reads JSON and CBOR on every frame:
 
@@ -231,7 +239,7 @@ This process does not send Hello. It announces `HELLO_CAP_CBOR` as `;cbor=1` at 
 
 VOID clients wrap live chat (Hello / small Encrypted / Ack) in onion cells. This node peels **one** layer. When `next` is another peer, it forwards. The inner frame is sent only after that hop’s Identify has completed; a connection that is merely established stays queued. Forwarding someone else’s cell is limited to 600 cells per minute from the previous hop and 6000 per minute overall. A mailbox reply is not counted against that hop. Logs do not record `next` or `src`.
 
-When `next` is this node, the cell is the mailbox exit. v2 opens the deliver seal, runs the same queue and mailbox operations as a direct `/void/chat` request (`Store`, `Query`, `CreateQueue`, `QueueStore`, `QueueQuery`), and wraps the reply (`Deliver`, an empty refusal, or `Ack`) into a new cell along the return path stored in the seal. That cell is forwarded to the previous hop. The request that carried the inbound cell is still a short `Ack`, with no mailbox body. The previous hop’s PeerId is not treated as the owner: a legacy PeerId query does not drain the old slot. If the reply does not fit the return cell, a query batch is put back. v1 has no return path in the seal, so a store may stay and a query is not consumed. `OnionDrop` that arrives already unwrapped is ignored.
+When `next` is this node, the cell is the mailbox exit. v2 opens the deliver seal, runs the same queue and mailbox operations as a direct `/void/chat` request (`Store`, `Query`, `CreateQueue`, `QueueStore`, `QueueChallengeRequest`, `QueueQuery`), and wraps the reply (`Deliver`, an empty refusal, or `Ack`) into a new cell along the return path stored in the seal (`reply_hops[0]`). The request that carried the inbound cell is still a short `Ack`, with no mailbox body. The previous hop’s PeerId is not treated as the owner: a legacy PeerId query does not drain the old slot. If the reply does not fit the return cell, a query batch is put back. v1 has no return path in the seal, so a store may stay and a query is not consumed. A top-level `OnionDrop` is ignored (no forwarding) and answered with `Ack`.
 
 v1 is the JSON cell. The inner packet is re-serialized: `Hello.caps`, `ts`, and `nonce` are **kept**. New clients sign those three fields; stripping `caps` makes the onion Hello fail.
 
@@ -250,7 +258,7 @@ The key is advertised in Identify: `void-bootstrap-node/0.4;onion=<64 hex>;osig=
 
 A path of one hop still links the two ends: this process sees Alice’s IP and Bob’s PeerId. A middle hop does not. Several **independent** operators are needed before entry and exit are different people. Several copies under one person ≈ one node. Set `VOID_OPERATOR` to a stable label so clients can avoid putting two of your nodes on one path.
 
-Circuit Relay v2 is unchanged. Offline mail is the queue above; a PeerId box is only what `VRM2` still has left.
+Circuit Relay v2 is unchanged. Contact queues are the primary offline mailbox; the legacy PeerId slot (`VRM3` / `VRM2`) still accepts `OfflineMailboxStore` for clients without a queue grant and drains on owner `OfflineMailboxQuery`.
 
 ## Security
 
@@ -262,6 +270,7 @@ Circuit Relay v2 is unchanged. Offline mail is the queue above; a PeerId box is 
 - `relay_mailbox.bin` — offline mail, encrypted with a key from `bootstrap_peer.key`. Together with the key it shows how many letters wait in each box. Do not publish or share.
 - `node_prekeys.bin` — signed prekeys and the one-time pool, encrypted with a different HKDF info (`VOID_PREKEY_v1`). Together with the key it shows which one-time keys are still unissued. Do not publish or share.
 - `onion.key` — hop key for `VOID_ONION_v1` and `v2`. A leak peels this node’s layer until the secret is erased (current key: 7 days, previous key: one day after that).
+- `void.lang` — saved startup language (`en` / `ru` / `ch` / `fr`), plain text, non-sensitive.
 
 ## License
 
