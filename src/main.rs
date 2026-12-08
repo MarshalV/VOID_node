@@ -1725,9 +1725,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         flush_pending_onion(&mut swarm, &mut pending_onion, peer_id, &cbor_peers);
                         let listen_copy = info.listen_addrs.clone();
                         for addr in info.listen_addrs {
-                            if addr_is_public_routable(&addr)
-                                || addr.to_string().contains("p2p-circuit")
-                            {
+                            if addr_is_public_routable(&addr) {
                                 swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
                             }
                             if let Some(port) = tcp_port_from_multiaddr(&addr) {
