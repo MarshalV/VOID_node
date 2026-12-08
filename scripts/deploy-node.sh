@@ -1,36 +1,80 @@
 #!/usr/bin/env bash
 # Сборка и (пере)запуск bootstrap-ноды VOID.
 #
-#   ./scripts/deploy-node.sh              # собрать release и перезапустить
-#   ./scripts/deploy-node.sh --no-build   # перезапустить текущим бинарником
+#   ./scripts/deploy-node.sh                           # интерактивная настройка, сборка и запуск
+#   ./scripts/deploy-node.sh --no-build                # без пересборки
+#   ./scripts/deploy-node.sh --isolated                # изолированная сеть (без вопроса)
+#   ./scripts/deploy-node.sh --join 198.51.100.10:4010 # присоединиться к сети (без вопроса)
+#   ./scripts/deploy-node.sh --lang ru                 # язык сообщений ноды (en|ru|ch|fr)
 #
 # Что делает:
-#   1) cargo build --release в каталоге ноды;
-#   2) останавливает уже запущенный экземпляр — systemd-юнит, если он есть,
+#   1) запрашивает язык и режим сети (изолированная сеть или подключение к IP[:port]
+#      другой VOID-ноды), аналогично прямому запуску бинарника, если параметры не
+#      переданы флагами или переменными окружения;
+#   2) cargo build --release в каталоге ноды (если не задан --no-build);
+#   3) останавливает уже запущенный экземпляр — systemd-юнит, если он есть,
 #      иначе любые процессы по имени бинарника (включая ручной nohup из
 #      другого каталога). Процесс ловит SIGINT, поэтому сначала SIGINT;
-#   3) стартует ноду: systemctl, если юнит включён, иначе nohup из каталога
-#      данных; лог предыдущего запуска сохраняется как node.log.1.
+#   4) стартует ноду: systemctl, если юнит включён (обновляя VOID_JOIN_SEED/VOID_LANG
+#      в EnvironmentFile юнита), иначе nohup из каталога данных; лог предыдущего
+#      запуска сохраняется как node.log.1.
 #
 # Переменные окружения:
-#   NODE_BIN      бинарник (по умолчанию target/release/void-bootstrap-node)
-#   DATA_DIR      каталог данных (bootstrap_peer.key, onion.key, relay_mailbox.bin);
-#                 по умолчанию ищется в /opt/void-bootstrap-node/data и /var/lib/void-node
-#   RUST_LOG      по умолчанию debug — иначе prekey/mailbox события не видны
-#   CARGO_OFFLINE 1 — сборка с --offline
-#   STOP_TIMEOUT  секунд на остановку (по умолчанию 15)
-#   USE_SYSTEMD   auto|1|0 (по умолчанию auto — если юнит void-bootstrap-node активен)
-#   INSTALL_BIN   1 — при systemd заменить бинарник по ExecStart (с .bak)
+#   NODE_BIN        бинарник (по умолчанию target/release/void-bootstrap-node)
+#   DATA_DIR        каталог данных (bootstrap_peer.key, onion.key, relay_mailbox.bin);
+#                   по умолчанию ищется в /opt/void-bootstrap-node/data и /var/lib/void-node
+#   VOID_JOIN_SEED  адрес IP[:port] другой VOID-ноды для подключения к сети,
+#                   либо пусто / "isolated" для изолированной сети (псевдоним: JOIN_SEED)
+#   VOID_LANG       язык сообщений ноды: en, ru, ch, fr (иначе void.lang / запрос)
+#   RUST_LOG        по умолчанию debug — иначе prekey/mailbox события не видны
+#   CARGO_OFFLINE   1 — сборка с --offline
+#   STOP_TIMEOUT    секунд на остановку (по умолчанию 15)
+#   USE_SYSTEMD     auto|1|0 (по умолчанию auto — если юнит void-bootstrap-node активен)
+#   INSTALL_BIN     1 — при systemd заменить бинарник по ExecStart (с .bak)
 
 set -euo pipefail
 
 BUILD=1
-for arg in "$@"; do
-    case "$arg" in
+JOIN_SET=0
+if [ "${VOID_JOIN_SEED+x}" = "x" ]; then
+    JOIN_SET=1
+    JOIN_SEED="$VOID_JOIN_SEED"
+elif [ "${JOIN_SEED+x}" = "x" ]; then
+    JOIN_SET=1
+else
+    JOIN_SEED=""
+fi
+LANG_ARG="${VOID_LANG:-}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
         --no-build) BUILD=0 ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
-        *) echo "неизвестный аргумент: $arg" >&2; exit 2 ;;
+        --isolated)
+            JOIN_SET=1
+            JOIN_SEED=""
+            ;;
+        --join)
+            [ $# -ge 2 ] || { echo "для --join нужен адрес IP[:port]" >&2; exit 2; }
+            shift
+            JOIN_SET=1
+            JOIN_SEED="$1"
+            ;;
+        --join=*)
+            JOIN_SET=1
+            JOIN_SEED="${1#--join=}"
+            ;;
+        --lang)
+            [ $# -ge 2 ] || { echo "для --lang нужен код: en|ru|ch|fr" >&2; exit 2; }
+            shift
+            LANG_ARG="$1"
+            ;;
+        --lang=*)
+            LANG_ARG="${1#--lang=}"
+            ;;
+        -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
+        *) echo "неизвестный аргумент: $1" >&2; exit 2 ;;
     esac
+    shift
 done
 
 NODE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -85,6 +129,94 @@ case "$USE_SYSTEMD" in
     0) SYSTEMD=0 ;;
     *) die "USE_SYSTEMD: ожидается auto|1|0" ;;
 esac
+
+# ─── Интерактивная настройка (как при прямом запуске ноды) ───────────────────
+trim() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+normalize_lang() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        en|eng|english) echo "en" ;;
+        ru|rus|russian) echo "ru" ;;
+        ch|zh|cn|chinese) echo "ch" ;;
+        fr|fra|french) echo "fr" ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_join_seed() {
+    local v
+    v="$(trim "$1")"
+    case "$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')" in
+        ""|isolated|none) echo "" ;;
+        *) echo "$v" ;;
+    esac
+}
+
+SEED_PORT_EFF="${SEED_PORT:-4010}"
+SAVED_LANG=""
+if [ -f "$DATA_DIR/void.lang" ]; then
+    SAVED_LANG="$(normalize_lang "$(trim "$(cat "$DATA_DIR/void.lang" 2>/dev/null || true)")" || true)"
+fi
+
+if [ -n "$LANG_ARG" ]; then
+    VOID_LANG="$(normalize_lang "$LANG_ARG")" || die "неизвестный язык: $LANG_ARG (используйте: en / ru / ch / fr)"
+    printf '%s' "$VOID_LANG" >"$DATA_DIR/void.lang" 2>/dev/null || true
+elif [ -t 0 ]; then
+    DEFAULT_LANG="${SAVED_LANG:-ru}"
+    while true; do
+        printf 'Language / Язык / 语言 / Langue  [en / ru / ch / fr]  (Enter = %s): ' "$DEFAULT_LANG"
+        IFS= read -r raw_lang || raw_lang=""
+        raw_lang="$(trim "$raw_lang")"
+        if [ -z "$raw_lang" ]; then
+            VOID_LANG="$DEFAULT_LANG"
+            break
+        fi
+        if VOID_LANG="$(normalize_lang "$raw_lang")"; then
+            break
+        fi
+        echo "Неизвестный язык. Используйте: en / ru / ch / fr"
+    done
+    printf '%s' "$VOID_LANG" >"$DATA_DIR/void.lang" 2>/dev/null || true
+else
+    VOID_LANG="${SAVED_LANG:-ru}"
+fi
+
+if [ "$JOIN_SET" = "0" ]; then
+    if [ -t 0 ]; then
+        echo
+        echo "Режим сети:"
+        echo "  1) Изолированная сеть (никого не запрашиваем; другие ноды смогут подключаться к нам)"
+        echo "  2) Присоединиться к существующей сети (подключиться к другой VOID-ноде)"
+        printf 'Введите IP[:port] другой VOID-ноды (или 1 / Enter — изолированная сеть; порт по умолчанию %s): ' "$SEED_PORT_EFF"
+        IFS= read -r net_choice || net_choice=""
+        net_choice="$(trim "$net_choice")"
+        case "$net_choice" in
+            ""|1)
+                JOIN_SEED=""
+                ;;
+            2)
+                printf 'Введите IP[:port] другой VOID-ноды (порт по умолчанию %s, Enter — изолированная сеть): ' "$SEED_PORT_EFF"
+                IFS= read -r join_input || join_input=""
+                JOIN_SEED="$join_input"
+                ;;
+            *)
+                JOIN_SEED="$net_choice"
+                ;;
+        esac
+        echo
+    else
+        JOIN_SEED=""
+    fi
+fi
+
+JOIN_SEED="$(normalize_join_seed "$JOIN_SEED")"
+if [ -n "$JOIN_SEED" ]; then
+    log "язык: $VOID_LANG | режим сети: присоединение к $JOIN_SEED (порт по умолчанию $SEED_PORT_EFF)"
+else
+    log "язык: $VOID_LANG | режим сети: изолированная сеть (seed-порт $SEED_PORT_EFF)"
+fi
 
 # ─── 1. Сборка ───────────────────────────────────────────────────────────────
 if [ "$BUILD" = "1" ]; then
@@ -158,13 +290,89 @@ else
 fi
 
 # ─── 3. Запуск ───────────────────────────────────────────────────────────────
+set_env_file_var() {
+    local file="$1" key="$2" val="$3" tmp
+    tmp="$(mktemp)"
+    awk -v k="$key" -v v="$val" '
+        BEGIN { done = 0 }
+        $0 ~ "^[[:space:]]*#?[[:space:]]*" k "=" {
+            if (!done) {
+                print k "=" v
+                done = 1
+            }
+            next
+        }
+        { print }
+        END {
+            if (!done) print k "=" v
+        }
+    ' "$file" >"$tmp"
+    cat "$tmp" >"$file"
+    rm -f "$tmp"
+}
+
+configure_systemd_env() {
+    local env_file
+    env_file="$(systemctl show -p EnvironmentFiles --value "$UNIT" 2>/dev/null | awk '{print $1}' | sed 's/^-//' || true)"
+    [ -n "$env_file" ] || env_file="/etc/void-node/void-node.env"
+
+    if [ -f "$env_file" ] && [ -w "$env_file" ]; then
+        set_env_file_var "$env_file" "VOID_LANG" "$VOID_LANG"
+        set_env_file_var "$env_file" "VOID_JOIN_SEED" "$JOIN_SEED"
+        log "обновлён $env_file (VOID_LANG=$VOID_LANG, VOID_JOIN_SEED=${JOIN_SEED:-<isolated>})"
+        return 0
+    fi
+
+    local dropin_dir="/etc/systemd/system/${UNIT}.d"
+    local dropin_file="$dropin_dir/10-deploy-network.conf"
+    if mkdir -p "$dropin_dir" 2>/dev/null && [ -w "$dropin_dir" ]; then
+        cat >"$dropin_file" <<EOF
+[Service]
+Environment="VOID_LANG=$VOID_LANG"
+Environment="VOID_JOIN_SEED=$JOIN_SEED"
+EOF
+        systemctl daemon-reload
+        log "обновлён drop-in $dropin_file (VOID_LANG=$VOID_LANG, VOID_JOIN_SEED=${JOIN_SEED:-<isolated>})"
+    else
+        warn "нет прав на запись в $env_file / $dropin_dir — передайте VOID_JOIN_SEED вручную или запустите с sudo"
+    fi
+}
+
+wait_for_startup() {
+    local max_wait="$1" elapsed=0 chunk=""
+    while [ "$elapsed" -lt "$max_wait" ]; do
+        if [ "$SYSTEMD" = "1" ]; then
+            systemctl is-active --quiet "$UNIT" || return 1
+            chunk="$(journalctl -u "$UNIT" --since "@$START_TS" --no-pager 2>/dev/null || true)"
+        else
+            kill -0 "$NEW_PID" 2>/dev/null || return 1
+            chunk="$(cat "$LOG_FILE" 2>/dev/null || true)"
+        fi
+        if printf '%s\n' "$chunk" | grep -Eqi "multiaddr|seed server listening|Чтобы другая нода|To let another node"; then
+            return 0
+        fi
+        sleep 0.5
+        elapsed=$((elapsed + 1))
+    done
+    return 0
+}
+
+START_TS="$(date +%s)"
+WAIT_STEPS=10
+[ -n "$JOIN_SEED" ] && WAIT_STEPS=24
+
 if [ "$SYSTEMD" = "1" ]; then
+    configure_systemd_env
     log "systemctl start $UNIT"
     systemctl start "$UNIT" || {
         journalctl -u "$UNIT" -n 40 --no-pager || true
         die "нода не стартовала"
     }
-    sleep 3
+    sleep 1
+    wait_for_startup "$WAIT_STEPS" || {
+        journalctl -u "$UNIT" -n 40 --no-pager || true
+        die "юнит не active"
+    }
     systemctl is-active --quiet "$UNIT" || {
         journalctl -u "$UNIT" -n 40 --no-pager || true
         die "юнит не active"
@@ -174,10 +382,22 @@ if [ "$SYSTEMD" = "1" ]; then
     journalctl -u "$UNIT" -n 20 --no-pager || true
 else
     [ -f "$LOG_FILE" ] && mv -f "$LOG_FILE" "$LOG_FILE.1"
-    log "старт: $NODE_BIN (cwd $DATA_DIR, RUST_LOG=$RUST_LOG)"
-    ( cd "$DATA_DIR" && RUST_LOG="$RUST_LOG" setsid nohup "$NODE_BIN" >>"$LOG_FILE" 2>&1 & echo $! >"$DATA_DIR/node.pid" )
+    log "старт: $NODE_BIN (cwd $DATA_DIR, RUST_LOG=$RUST_LOG, VOID_LANG=$VOID_LANG, VOID_JOIN_SEED=${JOIN_SEED:-<isolated>})"
+    (
+        cd "$DATA_DIR" && \
+        RUST_LOG="$RUST_LOG" \
+        VOID_LANG="$VOID_LANG" \
+        VOID_JOIN_SEED="$JOIN_SEED" \
+        setsid nohup "$NODE_BIN" </dev/null >>"$LOG_FILE" 2>&1 &
+        echo $! >"$DATA_DIR/node.pid"
+    )
     NEW_PID="$(cat "$DATA_DIR/node.pid")"
-    sleep 3
+    sleep 1
+    wait_for_startup "$WAIT_STEPS" || {
+        echo "--- $LOG_FILE (хвост) ---"
+        tail -n 40 "$LOG_FILE" || true
+        die "нода упала при старте"
+    }
     if ! kill -0 "$NEW_PID" 2>/dev/null; then
         echo "--- $LOG_FILE (хвост) ---"
         tail -n 40 "$LOG_FILE" || true
@@ -188,9 +408,19 @@ fi
 
 # ─── 4. Проверка ─────────────────────────────────────────────────────────────
 if [ "$SYSTEMD" = "1" ]; then
-    START_LOG="$(journalctl -u "$UNIT" -n 200 --no-pager 2>/dev/null || true)"
+    START_LOG="$(journalctl -u "$UNIT" --since "@$START_TS" --no-pager 2>/dev/null || journalctl -u "$UNIT" -n 200 --no-pager 2>/dev/null || true)"
 else
     START_LOG="$(tail -n 200 "$LOG_FILE" 2>/dev/null || true)"
+fi
+
+if [ -n "$JOIN_SEED" ]; then
+    if printf '%s\n' "$START_LOG" | grep -Eq ">>> (УСПЕХ|SUCCESS|成功|SUCCÈS)"; then
+        log "подключение к сети через $JOIN_SEED: УСПЕХ"
+    elif printf '%s\n' "$START_LOG" | grep -Eq ">>> (ОШИБКА подключения|CONNECTION ERROR|连接错误|ERREUR de connexion)"; then
+        warn "подключение к сети через $JOIN_SEED: ОШИБКА (нода перешла в изолированный режим; см. строки ниже)"
+    else
+        warn "результат подключения к $JOIN_SEED пока не появился в логе — проверьте лог ноды"
+    fi
 fi
 
 PEER_ID="$(printf '%s\n' "$START_LOG" | grep -oE '12D3Koo[A-Za-z0-9]+' | head -n1)"
@@ -214,4 +444,4 @@ if command -v ss >/dev/null 2>&1; then
 fi
 
 echo "--- стартовые строки ---"
-printf '%s\n' "$START_LOG" | grep -Ei "peer ?id|listen|seed|prekey|error|warn" | tail -n 20 || true
+printf '%s\n' "$START_LOG" | grep -Ei "peer ?id|listen|seed|prekey|error|warn|Режим:|Mode:|УСПЕХ|SUCCESS|ОШИБКА|Стартовый dial|Starter dial" | tail -n 25 || true

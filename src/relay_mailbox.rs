@@ -112,6 +112,7 @@ pub(crate) struct RelayMailbox {
     queues: HashMap<String, QueueSlot>,
     legacy: HashMap<String, Vec<StoredEnvelope>>,
     challenges: HashMap<[u8; 32], HashMap<[u8; 32], u64>>,
+    dirty: bool,
 }
 
 impl RelayMailbox {
@@ -143,7 +144,21 @@ impl RelayMailbox {
             queues: HashMap::new(),
             legacy: HashMap::new(),
             challenges: HashMap::new(),
+            dirty: false,
         }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn flush_if_dirty(&mut self) -> Result<bool, Box<dyn Error>> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.save()?;
+        self.dirty = false;
+        Ok(true)
     }
 
     fn ingest(&mut self, plain: &[u8], now: u64) {

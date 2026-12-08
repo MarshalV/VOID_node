@@ -114,6 +114,31 @@ async fn prompt_line(question: &str) -> String {
     .unwrap_or_default()
 }
 
+fn parse_join_seed_env(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("isolated")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn resolve_join_seed(lang: Lang, seed_port: u16) -> String {
+    if let Ok(raw) = std::env::var("VOID_JOIN_SEED") {
+        return parse_join_seed_env(&raw);
+    }
+    if !stdin_is_terminal() {
+        return parse_join_seed_env(&prompt_line("").await);
+    }
+    let question = lang.join_prompt(seed_port);
+    let answer = parse_join_seed_env(&prompt_line(&question).await);
+    println!();
+    answer
+}
+
 fn enable_utf8_stdio() {
     #[cfg(windows)]
     unsafe {
@@ -289,6 +314,9 @@ fn addr_is_quic(ma: &Multiaddr) -> bool {
 /// Publicly routable unicast address (excludes loopback, unspecified, RFC1918 LAN,
 /// link-local, CGNAT 100.64.0.0/10, IPv6 ULA/link-local).
 fn addr_is_public_routable(ma: &Multiaddr) -> bool {
+    if ma.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
+        return false;
+    }
     for p in ma.iter() {
         match p {
             Protocol::Ip4(v4) => {
@@ -631,7 +659,7 @@ fn undo_box(mail: &mut RelayMailbox, effect: BoxEffect) {
         changed = true;
     }
     if changed {
-        let _ = mail.save();
+        mail.mark_dirty();
     }
 }
 
@@ -670,7 +698,7 @@ fn box_response(
             envelopes,
         } => {
             if mail.accept_legacy(&recipient, envelopes, now) {
-                let _ = mail.save();
+                mail.mark_dirty();
                 Some(BoxEffect::bare(V1Packet::Ack))
             } else {
                 Some(BoxEffect::bare(V1Packet::OfflineMailboxDeliver {
@@ -690,7 +718,7 @@ fn box_response(
             if envs.is_empty() {
                 return Some(BoxEffect::bare(V1Packet::Ack));
             }
-            let _ = mail.save();
+            mail.mark_dirty();
             tracing::debug!(count = envs.len(), "relay: delivering legacy mail batch");
             Some(BoxEffect {
                 response: V1Packet::OfflineMailboxDeliver {
@@ -709,7 +737,7 @@ fn box_response(
         } => {
             let ok = mail.create(queue_id, owner_pk, write_token, expiry, &sig, now);
             if ok {
-                let _ = mail.save();
+                mail.mark_dirty();
             } else {
                 tracing::debug!("relay: queue create rejected");
             }
@@ -727,7 +755,7 @@ fn box_response(
         } => {
             let accepted = match mail.store(&queue_id, &proof, blob, now) {
                 crate::relay_mailbox::StoreResult::Stored { bucket } => {
-                    let _ = mail.save();
+                    mail.mark_dirty();
                     log_queue_store(&queue_id, bucket);
                     true
                 }
@@ -765,7 +793,7 @@ fn box_response(
             if blobs.is_empty() {
                 return Some(BoxEffect::bare(V1Packet::Ack));
             }
-            let _ = mail.save();
+            mail.mark_dirty();
             Some(BoxEffect {
                 response: V1Packet::QueueDeliver {
                     blobs: blobs.clone(),
@@ -1324,9 +1352,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     println!();
 
     // ---------- ask the operator for an entry-point ----------
-    let question = lang.join_prompt(seed_port);
-    let answer = prompt_line(&question).await;
-    println!();
+    let answer = resolve_join_seed(lang, seed_port).await;
 
     // ---------- libp2p swarm ----------
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
@@ -1535,6 +1561,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut port_refresh_tick = tokio::time::interval(Duration::from_secs(90));
     port_refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Debounced persistence: burst offline voice/file chunks (50–300 envelopes)
+    // coalesce into a single encrypted write per second instead of blocking Swarm on every chunk.
+    let mut mail_flush_tick = tokio::time::interval(Duration::from_secs(1));
+    mail_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reconnect_state = app_state.clone();
     let mut relay_mail = RelayMailbox::load(Some(&mailbox_key));
     if !relay_mail.is_empty() {
@@ -1558,12 +1588,21 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     loop {
         tokio::select! {
             _ = signal::ctrl_c() => {
+                if let Err(e) = relay_mail.flush_if_dirty() {
+                    tracing::warn!(?e, "relay: failed to flush offline mailbox on shutdown");
+                }
                 println!("{}", lang.stopping());
                 break;
             }
+            _ = mail_flush_tick.tick() => {
+                if let Err(e) = relay_mail.flush_if_dirty() {
+                    tracing::warn!(?e, "relay: failed to flush offline mailbox");
+                }
+            }
             _ = port_refresh_tick.tick() => {
                 if relay_mail.purge_expired(crate::relay_mailbox::now_secs()) {
-                    let _ = relay_mail.save();
+                    relay_mail.mark_dirty();
+                    let _ = relay_mail.flush_if_dirty();
                     tracing::debug!("relay: expired offline mail purged");
                 }
                 prekeys.purge(void_envelope::offline_mail::prekey_unix_now());
@@ -1912,6 +1951,7 @@ mod node_net_tests {
             "/ip6/::1/tcp/50001",
             "/ip6/fe80::1/tcp/50001",
             "/ip6/fc00::1/tcp/50001",
+            "/ip4/147.78.64.22/tcp/4001/p2p/12D3KooWBPLbLPKy3s6u4b1WEfxz1qzHNWKfRAYPP5siQoEcEaMr/p2p-circuit/p2p/12D3KooWEsSNkreAC4yRNU8Ht5i9SqhBv8jEmktbjF9JG4AT4mV3",
         ];
         for s in bad {
             let ma: Multiaddr = s.parse().unwrap();
@@ -1937,5 +1977,22 @@ mod node_net_tests {
         );
         let lan: Multiaddr = "/ip4/192.168.31.153/tcp/50001".parse().unwrap();
         assert!(external_addr_from_observed(&lan, 4001).is_none());
+    }
+
+    #[test]
+    fn parse_join_seed_env_handles_isolated_and_addr() {
+        assert_eq!(parse_join_seed_env(""), "");
+        assert_eq!(parse_join_seed_env("   "), "");
+        assert_eq!(parse_join_seed_env("isolated"), "");
+        assert_eq!(parse_join_seed_env("ISOLATED"), "");
+        assert_eq!(parse_join_seed_env("none"), "");
+        assert_eq!(
+            parse_join_seed_env(" 198.51.100.10:4010 "),
+            "198.51.100.10:4010"
+        );
+        assert_eq!(
+            parse_join_seed_env("seed.example.com"),
+            "seed.example.com"
+        );
     }
 }

@@ -183,6 +183,10 @@ cat > "$STAGE/etc/void-node/void-node.env" <<'EOF'
 # Язык сообщений оператора: en, ru, ch, fr
 VOID_LANG=ru
 
+# Подключение к существующей сети при старте: IP[:port] другой VOID-ноды.
+# Пусто (или isolated) — работать как изолированная сеть.
+# VOID_JOIN_SEED=198.51.100.10:4010
+
 # libp2p: TCP и UDP/QUIC
 LISTEN_PORT=4001
 

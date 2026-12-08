@@ -101,6 +101,7 @@ it is your `PeerId` and the static Ed25519 key for the seed protocol.
 | `CLOUDPUB_CONFIG` | auto-search | Path to CloudPub (`clo`) config; if unset, searches `~/.config/cloudpub/client.toml`, `%APPDATA%/cloudpub/client.toml`, `/etc/cloudpub/config.toml`, `C:/ProgramData/cloudpub/client.toml` |
 | `CLOUDPUB_AUTO_PUBLISH` | `0` | `1`/`true`/`yes`/`on` — `clo register tcp …` + `clo run` for libp2p and seed (`clo ls` / config discovery still runs when `0`) |
 | `VOID_OPERATOR` | — | Operator label advertised as `;op=<label>` in Identify (up to 32 bytes; `;` and control chars stripped) |
+| `VOID_JOIN_SEED` | — | Non-interactive startup join address `IP[:port]` (skips the join prompt; empty / `isolated` / `none` = isolated network) |
 | `RUST_LOG` | `info` | tracing log level. |
 | `VOID_LANG` | — | Startup language: `en`, `ru`, `ch`, or `fr`. Otherwise `void.lang`, then the prompt |
 
@@ -153,7 +154,7 @@ Line for `void-bootstrap.txt`:
 ## Linux packaging and deployment scripts
 
 - `scripts/build-linux-deb.sh` — builds the release binary and packages `dist/void-bootstrap-node_<version>_<arch>.deb` (installs `/usr/bin/void-bootstrap-node`, systemd unit `void-bootstrap-node.service`, user `voidnode`, `/etc/void-node/void-node.env`, and `/var/lib/void-node`). Supports `--build-only`, `--pack-only`, `TARGET` (e.g. `aarch64-unknown-linux-gnu`), and `DEB_ARCH`.
-- `scripts/deploy-node.sh` — builds (unless `--no-build`) and restarts the node via `systemctl` (when `void-bootstrap-node.service` is active and `USE_SYSTEMD=auto|1`) or `nohup` (writing `node.log` / `node.log.1` and `node.pid`). Configurable via `NODE_BIN`, `DATA_DIR`, `RUST_LOG` (default `debug`), `CARGO_OFFLINE`, `STOP_TIMEOUT`, `USE_SYSTEMD`, `INSTALL_BIN`, `ALLOW_NEW_IDENTITY`, and `EXPECTED_PEER_ID`.
+- `scripts/deploy-node.sh` — mirrors the interactive startup setup (language + isolated network vs. joining an existing `IP[:port]` seed), builds (unless `--no-build`), and restarts the node via `systemctl` (updating `VOID_LANG`/`VOID_JOIN_SEED` in the unit's `EnvironmentFile` or drop-in) or `nohup` (writing `node.log` / `node.log.1` and `node.pid`). Flags: `--no-build`, `--isolated`, `--join <IP[:port]>`, `--lang <en|ru|ch|fr>`. Also configurable via `NODE_BIN`, `DATA_DIR`, `VOID_JOIN_SEED` / `JOIN_SEED`, `VOID_LANG`, `RUST_LOG` (default `debug`), `CARGO_OFFLINE`, `STOP_TIMEOUT`, `USE_SYSTEMD`, `INSTALL_BIN`, `ALLOW_NEW_IDENTITY`, and `EXPECTED_PEER_ID`.
 
 ## Running in the background (Windows)
 
