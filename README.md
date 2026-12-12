@@ -154,7 +154,42 @@ Line for `void-bootstrap.txt`:
 ## Linux packaging and deployment scripts
 
 - `scripts/build-linux-deb.sh` — builds the release binary and packages `dist/void-bootstrap-node_<version>_<arch>.deb` (installs `/usr/bin/void-bootstrap-node`, systemd unit `void-bootstrap-node.service`, user `voidnode`, `/etc/void-node/void-node.env`, and `/var/lib/void-node`). Supports `--build-only`, `--pack-only`, `TARGET` (e.g. `aarch64-unknown-linux-gnu`), and `DEB_ARCH`.
-- `scripts/deploy-node.sh` — mirrors the interactive startup setup (language + isolated network vs. joining an existing `IP[:port]` seed), builds (unless `--no-build`), and restarts the node via `systemctl` (updating `VOID_LANG`/`VOID_JOIN_SEED` in the unit's `EnvironmentFile` or drop-in) or `nohup` (writing `node.log` / `node.log.1` and `node.pid`). Flags: `--no-build`, `--isolated`, `--join <IP[:port]>`, `--lang <en|ru|ch|fr>`. Also configurable via `NODE_BIN`, `DATA_DIR`, `VOID_JOIN_SEED` / `JOIN_SEED`, `VOID_LANG`, `RUST_LOG` (default `debug`), `CARGO_OFFLINE`, `STOP_TIMEOUT`, `USE_SYSTEMD`, `INSTALL_BIN`, `ALLOW_NEW_IDENTITY`, and `EXPECTED_PEER_ID`.
+- `scripts/deploy-node.sh` — builds (unless `--no-build`), configures language and network mode (isolated network vs. joining an existing `IP[:port]` seed), and starts/restarts the node via `systemctl` (updating `VOID_LANG`/`VOID_JOIN_SEED` in the unit's `EnvironmentFile` or drop-in) or `nohup` (writing `node.log` / `node.log.1` and `node.pid`).
+
+Run via `bash scripts/deploy-node.sh` so `chmod +x` does not dirty the git working tree before `git pull`.
+
+### Deploying on a new server (first run)
+
+Interactive (prompts for data directory `/var/lib/void-node`, language, and isolated vs. join address):
+
+```bash
+bash scripts/deploy-node.sh
+```
+
+Non-interactive — create `/var/lib/void-node`, generate a new identity (`bootstrap_peer.key` / `onion.key`), build, and join an existing VOID node (default seed port `4010`):
+
+```bash
+bash scripts/deploy-node.sh --init --join <SEED_NODE_IP> --lang ru
+```
+
+Or start a standalone (isolated) first node:
+
+```bash
+bash scripts/deploy-node.sh --init --isolated --lang ru
+```
+
+### Connecting an already-built node to another VOID node
+
+```bash
+bash scripts/deploy-node.sh --no-build --join <SEED_NODE_IP>
+```
+
+Make sure the firewall allows **TCP/UDP 4001** (libp2p) and **TCP 4010** (`/void-seed/v1`) on **both** the seed node and the new node. On success the script logs `подключение к сети через <SEED_NODE_IP>: УСПЕХ` (or `SUCCESS`), and the nodes exchange `BootstrapGossip` and onion keys automatically.
+
+### `deploy-node.sh` flags and environment variables
+
+- Flags: `--init`, `--no-build`, `--isolated`, `--join <IP[:port]>`, `--lang <en|ru|ch|fr>`.
+- Environment variables: `NODE_BIN`, `DATA_DIR` (auto-detected from `/opt/void-bootstrap-node/data` or `/var/lib/void-node`), `VOID_JOIN_SEED` / `JOIN_SEED`, `VOID_LANG`, `RUST_LOG` (default `debug`), `CARGO_OFFLINE`, `STOP_TIMEOUT`, `USE_SYSTEMD` (`auto|1|0`), `INSTALL_BIN`, `ALLOW_NEW_IDENTITY` (`1` to create a new `bootstrap_peer.key`), and `EXPECTED_PEER_ID` (optional check against a pinned PeerId).
 
 ## Running in the background (Windows)
 
