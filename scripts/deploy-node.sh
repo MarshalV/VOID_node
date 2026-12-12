@@ -2,6 +2,7 @@
 # Сборка и (пере)запуск bootstrap-ноды VOID.
 #
 #   ./scripts/deploy-node.sh                           # интерактивная настройка, сборка и запуск
+#   ./scripts/deploy-node.sh --init                    # первичное развёртывание на новом сервере
 #   ./scripts/deploy-node.sh --no-build                # без пересборки
 #   ./scripts/deploy-node.sh --isolated                # изолированная сеть (без вопроса)
 #   ./scripts/deploy-node.sh --join 198.51.100.10:4010 # присоединиться к сети (без вопроса)
@@ -48,6 +49,9 @@ LANG_ARG="${VOID_LANG:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --init)
+            ALLOW_NEW_IDENTITY=1
+            ;;
         --no-build) BUILD=0 ;;
         --isolated)
             JOIN_SET=1
@@ -90,6 +94,10 @@ warn() { printf '\033[1;33m[deploy]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m[deploy] %s\033[0m\n' "$*" >&2; exit 1; }
 
 # ─── Каталог данных ──────────────────────────────────────────────────────────
+trim() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
 detect_data_dir() {
     for d in /opt/void-bootstrap-node/data /var/lib/void-node; do
         if [ -f "$d/bootstrap_peer.key" ] || [ -f "$d/onion.key" ]; then
@@ -99,17 +107,56 @@ detect_data_dir() {
     return 1
 }
 DATA_DIR="${DATA_DIR:-$(detect_data_dir || true)}"
-[ -n "$DATA_DIR" ] || die "каталог данных не найден; укажите DATA_DIR=/путь (там bootstrap_peer.key/onion.key)"
-[ -d "$DATA_DIR" ] || die "нет каталога данных $DATA_DIR"
+NEW_IDENTITY=0
+if [ -z "$DATA_DIR" ]; then
+    if [ "${ALLOW_NEW_IDENTITY:-0}" = "1" ]; then
+        DATA_DIR="/var/lib/void-node"
+    elif [ -t 0 ]; then
+        warn "каталог данных (bootstrap_peer.key/onion.key) не найден в /opt/void-bootstrap-node/data и /var/lib/void-node."
+        echo "Если это новый сервер — можно создать каталог и сгенерировать новую identity (PeerId)."
+        printf 'Путь к каталогу данных [Enter = /var/lib/void-node, n = отмена]: '
+        IFS= read -r init_dir || init_dir=""
+        init_dir="$(trim "$init_dir")"
+        case "$(printf '%s' "$init_dir" | tr '[:upper:]' '[:lower:]')" in
+            n|no|нет)
+                die "отменено; укажите существующий DATA_DIR=/путь"
+                ;;
+            "")
+                DATA_DIR="/var/lib/void-node"
+                ALLOW_NEW_IDENTITY=1
+                ;;
+            *)
+                DATA_DIR="$init_dir"
+                ALLOW_NEW_IDENTITY=1
+                ;;
+        esac
+    else
+        die "каталог данных не найден; для нового сервера используйте --init или DATA_DIR=/var/lib/void-node ALLOW_NEW_IDENTITY=1"
+    fi
+fi
+
+if [ ! -d "$DATA_DIR" ]; then
+    if [ "${ALLOW_NEW_IDENTITY:-0}" = "1" ]; then
+        mkdir -p "$DATA_DIR" || die "не удалось создать каталог данных $DATA_DIR"
+        log "создан каталог данных: $DATA_DIR"
+    else
+        die "нет каталога данных $DATA_DIR (для нового сервера используйте --init или ALLOW_NEW_IDENTITY=1)"
+    fi
+fi
 LOG_FILE="$DATA_DIR/node.log"
 
 # Нода молча генерирует новую identity, если файла нет, — и тогда у неё
 # другой PeerId, к которому клиенты подключиться не могут.
-if [ ! -f "$DATA_DIR/bootstrap_peer.key" ] && [ "${ALLOW_NEW_IDENTITY:-0}" != "1" ]; then
-    die "нет $DATA_DIR/bootstrap_peer.key — нода поднялась бы с НОВЫМ PeerId.
+if [ ! -f "$DATA_DIR/bootstrap_peer.key" ]; then
+    if [ "${ALLOW_NEW_IDENTITY:-0}" = "1" ]; then
+        NEW_IDENTITY=1
+        log "первый запуск в $DATA_DIR — будет сгенерирована новая identity (PeerId)"
+    else
+        die "нет $DATA_DIR/bootstrap_peer.key — нода поднялась бы с НОВЫМ PeerId.
      Проверьте DATA_DIR (ключ лежит там, где нода работала раньше:
      /opt/void-bootstrap-node/data или /var/lib/void-node).
-     Осознанно: ALLOW_NEW_IDENTITY=1"
+     Для нового сервера: --init или ALLOW_NEW_IDENTITY=1"
+    fi
 fi
 
 # ─── systemd ─────────────────────────────────────────────────────────────────
@@ -131,10 +178,6 @@ case "$USE_SYSTEMD" in
 esac
 
 # ─── Интерактивная настройка (как при прямом запуске ноды) ───────────────────
-trim() {
-    printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
-}
-
 normalize_lang() {
     case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
         en|eng|english) echo "en" ;;
@@ -424,13 +467,19 @@ if [ -n "$JOIN_SEED" ]; then
 fi
 
 PEER_ID="$(printf '%s\n' "$START_LOG" | grep -oE '12D3Koo[A-Za-z0-9]+' | head -n1)"
-EXPECTED_PEER_ID="${EXPECTED_PEER_ID:-12D3KooWCAH8ykDMThNRRVLAM6LnuVrJeoZrQADzHC2x6ddhZxyG}"
+EXPECTED_PEER_ID="${EXPECTED_PEER_ID:-}"
 if [ -z "$PEER_ID" ]; then
     warn "PeerId в логе не найден — нода может быть ещё не готова"
-elif [ "$PEER_ID" = "$EXPECTED_PEER_ID" ]; then
-    log "PeerId $PEER_ID — совпадает с ожидаемым"
+elif [ -n "$EXPECTED_PEER_ID" ]; then
+    if [ "$PEER_ID" = "$EXPECTED_PEER_ID" ]; then
+        log "PeerId $PEER_ID — совпадает с ожидаемым"
+    else
+        warn "PeerId $PEER_ID ≠ ожидаемый $EXPECTED_PEER_ID — клиенты к такой ноде не подключатся (не тот DATA_DIR/ключ?)"
+    fi
+elif [ "$NEW_IDENTITY" = "1" ]; then
+    log "создан новый PeerId: $PEER_ID (сохранён в $DATA_DIR/bootstrap_peer.key)"
 else
-    warn "PeerId $PEER_ID ≠ ожидаемый $EXPECTED_PEER_ID — клиенты к такой ноде не подключатся (не тот DATA_DIR/ключ?)"
+    log "PeerId: $PEER_ID"
 fi
 
 if command -v ss >/dev/null 2>&1; then
