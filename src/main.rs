@@ -958,6 +958,7 @@ fn rr_class(packet: &V1Packet) -> RrClass {
     match packet {
         V1Packet::OfflineMailboxStore { .. }
         | V1Packet::OfflineMailboxQuery { .. }
+        | V1Packet::MailboxChallengeRequest { .. }
         | V1Packet::CreateQueue { .. }
         | V1Packet::QueueStore { .. }
         | V1Packet::QueueChallengeRequest { .. }
@@ -1014,6 +1015,11 @@ fn dispatch_mail(
                     },
                 );
             }
+        }
+        V1Packet::MailboxChallengeRequest { .. } => {
+            // Нода аутентифицирует владельца по TCP PeerId на OfflineMailboxQuery;
+            // отвечаем Ack вместо закрытия канала, чтобы не провоцировать `empty chat frame`.
+            send_rr_response(swarm, channel, cbor, V1Packet::Ack);
         }
         V1Packet::PrekeyPut {
             peer_id,
@@ -1755,9 +1761,27 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         tracing::info!(%address, "listening");
                     }
                     SwarmEvent::ConnectionEstablished {
-                        peer_id, endpoint, ..
+                        peer_id,
+                        connection_id,
+                        endpoint,
+                        num_established,
+                        ..
                     } => {
                         let remote = endpoint.get_remote_address().clone();
+                        // Не плодим десятки параллельных QUIC/TCP-соединений с одним пиром
+                        // (например, при взаимном dial между двумя нодами).
+                        if u32::from(num_established) > 1
+                            && (addr_is_quic(&remote) || u32::from(num_established) > 2)
+                        {
+                            tracing::debug!(
+                                %peer_id,
+                                n = u32::from(num_established),
+                                quic = addr_is_quic(&remote),
+                                "closing duplicate peer connection"
+                            );
+                            let _ = swarm.close_connection(connection_id);
+                            continue;
+                        }
                         let replace = peer_remote_addrs
                             .get(&peer_id)
                             .is_none_or(|prev| {
@@ -1794,7 +1818,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         flush_pending_onion(&mut swarm, &mut pending_onion, peer_id, &cbor_peers);
                         let listen_copy = info.listen_addrs.clone();
                         for addr in info.listen_addrs {
-                            if addr_is_public_routable(&addr) {
+                            if !addr_is_quic(&addr) && addr_is_public_routable(&addr) {
                                 swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
                             }
                             if let Some(port) = tcp_port_from_multiaddr(&addr) {
