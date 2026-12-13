@@ -93,6 +93,7 @@ struct BootBehaviour {
     identify: identify::Behaviour,
     kad: kad::Behaviour<kad_store::VoidKadStore>,
     relay: relay::Behaviour,
+    relay_client: relay::client::Behaviour,
     autonat: autonat::Behaviour,
     ping: ping::Behaviour,
     /// Store-and-forward офлайн-почты для VOID-клиентов (E2EE-конверты opaque).
@@ -762,20 +763,54 @@ fn box_response(
                 }))
             }
         }
-        V1Packet::OfflineMailboxQuery { recipient, .. } => {
-            let own = authed.is_some_and(|id| recipient.parse::<PeerId>().ok() == Some(id));
-            if !own {
-                if authed.is_some() {
-                    tracing::debug!("relay: mailbox query for foreign recipient denied");
+        V1Packet::MailboxChallengeRequest { recipient } => {
+            let response = match recipient.parse::<PeerId>() {
+                Ok(pid) => {
+                    let (nonce, ts) = mail.issue_legacy_challenge(pid, now);
+                    V1Packet::MailboxChallenge { nonce, ts }
                 }
+                Err(_) => V1Packet::Ack,
+            };
+            Some(BoxEffect::bare(response))
+        }
+        V1Packet::OfflineMailboxQuery {
+            recipient,
+            ts,
+            nonce,
+            sig,
+        } => {
+            let Ok(recip_peer) = recipient.parse::<PeerId>() else {
+                return Some(BoxEffect::bare(V1Packet::Ack));
+            };
+            let own = match authed {
+                Some(id) if id == recip_peer => true,
+                _ => mail.authorize_legacy_query(&recip_peer, ts, &nonce, &sig, now),
+            };
+            if !own {
+                tracing::debug!(
+                    via_onion = authed.is_none(),
+                    "relay: mailbox query for foreign or unsigned recipient denied"
+                );
                 return Some(BoxEffect::bare(V1Packet::Ack));
             }
-            let envs = mail.take_legacy(&recipient, batch, now);
+            let envs = if authed.is_none() {
+                mail.take_legacy_for_onion(
+                    &recipient,
+                    crate::relay_mailbox::ONION_DELIVER_MAX_JSON_BYTES,
+                    now,
+                )
+            } else {
+                mail.take_legacy(&recipient, batch, now)
+            };
             if envs.is_empty() {
                 return Some(BoxEffect::bare(V1Packet::Ack));
             }
             mail.mark_dirty();
-            tracing::debug!(count = envs.len(), "relay: delivering legacy mail batch");
+            tracing::debug!(
+                count = envs.len(),
+                via_onion = authed.is_none(),
+                "relay: delivering legacy mail batch"
+            );
             Some(BoxEffect {
                 response: V1Packet::OfflineMailboxDeliver {
                     envelopes: envs.clone(),
@@ -901,7 +936,7 @@ fn onion_try_forward(
     next: PeerId,
     packet: V1Packet,
     onion_dir: &HashMap<PeerId, OnionPeer>,
-    self_addrs: &[Multiaddr],
+    _self_addrs: &[Multiaddr],
     pending: &mut HashMap<PeerId, Vec<V1Packet>>,
     identified: &std::collections::HashSet<PeerId>,
     from: PeerId,
@@ -928,9 +963,8 @@ fn onion_try_forward(
             swarm.behaviour_mut().kad.add_address(&next, addr.clone());
         }
     }
-    addrs.extend(circuit_dial_addrs(self_addrs, next));
     for (relay_id, relay) in onion_dir {
-        if *relay_id == next {
+        if *relay_id == next || *relay_id == *swarm.local_peer_id() {
             continue;
         }
         addrs.extend(circuit_dial_addrs(&relay.addrs, next));
@@ -988,6 +1022,7 @@ fn dispatch_mail(
     match packet {
         V1Packet::OfflineMailboxStore { .. }
         | V1Packet::OfflineMailboxQuery { .. }
+        | V1Packet::MailboxChallengeRequest { .. }
         | V1Packet::CreateQueue { .. }
         | V1Packet::QueueStore { .. }
         | V1Packet::QueueChallengeRequest { .. }
@@ -1015,11 +1050,6 @@ fn dispatch_mail(
                     },
                 );
             }
-        }
-        V1Packet::MailboxChallengeRequest { .. } => {
-            // Нода аутентифицирует владельца по TCP PeerId на OfflineMailboxQuery;
-            // отвечаем Ack вместо закрытия канала, чтобы не провоцировать `empty chat frame`.
-            send_rr_response(swarm, channel, cbor, V1Packet::Ack);
         }
         V1Packet::PrekeyPut {
             peer_id,
@@ -1430,7 +1460,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         )?
         .with_quic()
         .with_dns()?
-        .with_behaviour(|key| {
+        .with_relay_client(noise::Config::new, || {
+            let mut c = yamux::Config::default();
+            c.set_max_num_streams(512);
+            c
+        })?
+        .with_behaviour(|key, relay_client| {
             let pid = key.public().to_peer_id();
 
             let identify = identify::Behaviour::new(
@@ -1488,6 +1523,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 identify,
                 kad,
                 relay,
+                relay_client,
                 autonat,
                 ping,
                 request_response,

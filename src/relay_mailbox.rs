@@ -38,10 +38,15 @@ const MAX_LEGACY_LETTERS: usize = 1024;
 const MAX_LEGACY_BYTES: usize = 32 * 1024 * 1024;
 /// Batch size for a deliver frame (JSON expands).
 pub(crate) const DELIVER_BATCH_PLAIN_BYTES: usize = 512 * 1024;
+/// Max JSON payload size for an onion-routed `OfflineMailboxDeliver` response
+/// so it always fits inside the 64 KiB `void-onion` v2 cell bucket.
+pub(crate) const ONION_DELIVER_MAX_JSON_BYTES: usize = 58 * 1024;
+const MAILBOX_QUERY_PREFIX: &[u8] = b"VOID_MAILBOX_QUERY_v1";
 const MAX_OWNER_PK: usize = 4096;
 const MAX_SIG: usize = 256;
 const CHALLENGE_TTL_SECS: u64 = 120;
 const MAX_CHALLENGES: usize = 64;
+const MAX_LEGACY_CHALLENGES: usize = 4096;
 
 pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
@@ -112,6 +117,7 @@ pub(crate) struct RelayMailbox {
     queues: HashMap<String, QueueSlot>,
     legacy: HashMap<String, Vec<StoredEnvelope>>,
     challenges: HashMap<[u8; 32], HashMap<[u8; 32], u64>>,
+    legacy_challenges: HashMap<[u8; 32], (libp2p::PeerId, u64)>,
     dirty: bool,
 }
 
@@ -144,6 +150,7 @@ impl RelayMailbox {
             queues: HashMap::new(),
             legacy: HashMap::new(),
             challenges: HashMap::new(),
+            legacy_challenges: HashMap::new(),
             dirty: false,
         }
     }
@@ -289,6 +296,8 @@ impl RelayMailbox {
         for id in stale {
             self.challenges.remove(&id);
         }
+        self.legacy_challenges
+            .retain(|_, (_, issued_at)| issued_at.abs_diff(now) <= CHALLENGE_TTL_SECS);
         changed
     }
 
@@ -512,6 +521,91 @@ impl RelayMailbox {
         true
     }
 
+    /// Mint a one-time challenge nonce for signed `OfflineMailboxQuery` (onion fetch).
+    pub(crate) fn issue_legacy_challenge(
+        &mut self,
+        recipient: libp2p::PeerId,
+        now: u64,
+    ) -> ([u8; 32], u64) {
+        self.legacy_challenges
+            .retain(|_, (_, ts)| ts.abs_diff(now) <= CHALLENGE_TTL_SECS);
+        if self.legacy_challenges.len() >= MAX_LEGACY_CHALLENGES {
+            if let Some(old) = self.legacy_challenges.keys().next().copied() {
+                self.legacy_challenges.remove(&old);
+            }
+        }
+        let mut nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        self.legacy_challenges.insert(nonce, (recipient, now));
+        (nonce, now)
+    }
+
+    /// Consume a previously issued challenge and verify the recipient's Ed25519 signature
+    /// over `VOID_MAILBOX_QUERY_v1 || recipient_bytes || ts_le || nonce`.
+    pub(crate) fn authorize_legacy_query(
+        &mut self,
+        recipient: &libp2p::PeerId,
+        ts: u64,
+        nonce: &[u8; 32],
+        sig: &[u8],
+        now: u64,
+    ) -> bool {
+        self.legacy_challenges
+            .retain(|_, (_, issued_at)| issued_at.abs_diff(now) <= CHALLENGE_TTL_SECS);
+        if ts.abs_diff(now) > CHALLENGE_TTL_SECS || sig.is_empty() || sig.len() > MAX_SIG {
+            return false;
+        }
+        let Some((expected_recipient, expected_ts)) = self.legacy_challenges.get(nonce).copied()
+        else {
+            return false;
+        };
+        if expected_recipient != *recipient || expected_ts != ts {
+            return false;
+        }
+        self.legacy_challenges.remove(nonce);
+        verify_legacy_query_sig(recipient, ts, nonce, sig)
+    }
+
+    /// Take as many legacy envelopes as fit inside `max_json_bytes` for an onion reply.
+    /// Individual envelopes that alone exceed `max_json_bytes` are skipped (left for direct fetch)
+    /// so they never head-of-line block smaller messages behind them.
+    pub(crate) fn take_legacy_for_onion(
+        &mut self,
+        recipient: &str,
+        max_json_bytes: usize,
+        now: u64,
+    ) -> Vec<OfflineEnvelope> {
+        let id = self.legacy_slot(recipient);
+        let Some(slot) = self.legacy.get_mut(&id) else {
+            return Vec::new();
+        };
+        slot.retain(|s| now.saturating_sub(s.stored_at) < LEGACY_TTL_SECS);
+        let mut out = Vec::new();
+        let mut remaining = Vec::with_capacity(slot.len());
+        let mut approx_json = 64usize; // {"OfflineMailboxDeliver":{"envelopes":[]}}
+        for stored in slot.drain(..) {
+            let item_json = serde_json::to_vec(&stored.env)
+                .map(|v| v.len() + 1)
+                .unwrap_or(usize::MAX);
+            if item_json + 64 > max_json_bytes {
+                // Too big for 64 KiB onion reply cell: keep in slot for direct TCP fetch.
+                remaining.push(stored);
+                continue;
+            }
+            if !out.is_empty() && approx_json.saturating_add(item_json) > max_json_bytes {
+                remaining.push(stored);
+                continue;
+            }
+            approx_json = approx_json.saturating_add(item_json);
+            out.push(stored.env);
+        }
+        *slot = remaining;
+        if slot.is_empty() {
+            self.legacy.remove(&id);
+        }
+        out
+    }
+
     /// VRM2 slot for `recipient`, only when that string is the TCP peer.
     pub(crate) fn take_legacy(
         &mut self,
@@ -599,6 +693,29 @@ fn queue_slot(seal_key: Option<&[u8; 32]>, queue_id: &[u8; 32]) -> String {
         Some(key) => crate::seal::mailbox_slot(key, &hex),
         None => hex,
     }
+}
+
+fn verify_legacy_query_sig(
+    recipient: &libp2p::PeerId,
+    ts: u64,
+    nonce: &[u8; 32],
+    sig: &[u8],
+) -> bool {
+    const CODE_IDENTITY: u64 = 0;
+    let mh = recipient.as_ref();
+    if mh.code() != CODE_IDENTITY {
+        return false;
+    }
+    let Ok(pk) = libp2p::identity::PublicKey::try_decode_protobuf(mh.digest()) else {
+        return false;
+    };
+    let id = recipient.to_bytes();
+    let mut msg = Vec::with_capacity(MAILBOX_QUERY_PREFIX.len() + id.len() + 8 + 32);
+    msg.extend_from_slice(MAILBOX_QUERY_PREFIX);
+    msg.extend_from_slice(&id);
+    msg.extend_from_slice(&ts.to_le_bytes());
+    msg.extend_from_slice(nonce);
+    pk.verify(&msg, sig)
 }
 
 fn envelope_len(env: &OfflineEnvelope) -> usize {
@@ -798,6 +915,55 @@ mod tests {
         ));
         assert!(mail.take_batch(&queue_id, 1 << 20, expiry).is_empty());
         assert!(!mail.queues.contains_key(&queue_slot(None, &queue_id)));
+    }
+
+    #[test]
+    fn legacy_onion_challenge_authorizes_and_fits_onion_budget() {
+        let now = 2_000u64;
+        let kp = libp2p::identity::Keypair::generate_ed25519();
+        let pid = kp.public().to_peer_id();
+        let other_kp = libp2p::identity::Keypair::generate_ed25519();
+        let mut mail = RelayMailbox::empty(None);
+
+        let mut big = env("big");
+        big.ct = vec![200u8; 25 * 1024]; // ~100 KiB in JSON (> 58 KiB onion budget)
+        let small1 = env("small1");
+        let small2 = env("small2");
+        assert!(mail.accept_legacy(&pid.to_string(), vec![big, small1, small2], now));
+
+        let (nonce, ts) = mail.issue_legacy_challenge(pid, now);
+        let id_bytes = pid.to_bytes();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(MAILBOX_QUERY_PREFIX);
+        msg.extend_from_slice(&id_bytes);
+        msg.extend_from_slice(&ts.to_le_bytes());
+        msg.extend_from_slice(&nonce);
+
+        // Wrong signer is rejected and consumes the nonce.
+        let bad_sig = other_kp.sign(&msg).unwrap();
+        assert!(!mail.authorize_legacy_query(&pid, ts, &nonce, &bad_sig, now));
+        let good_sig = kp.sign(&msg).unwrap();
+        assert!(!mail.authorize_legacy_query(&pid, ts, &nonce, &good_sig, now));
+
+        // Fresh nonce with valid recipient signature succeeds once.
+        let (nonce2, ts2) = mail.issue_legacy_challenge(pid, now);
+        let mut msg2 = Vec::new();
+        msg2.extend_from_slice(MAILBOX_QUERY_PREFIX);
+        msg2.extend_from_slice(&id_bytes);
+        msg2.extend_from_slice(&ts2.to_le_bytes());
+        msg2.extend_from_slice(&nonce2);
+        let sig2 = kp.sign(&msg2).unwrap();
+        assert!(mail.authorize_legacy_query(&pid, ts2, &nonce2, &sig2, now));
+        assert!(!mail.authorize_legacy_query(&pid, ts2, &nonce2, &sig2, now));
+
+        // Onion take skips oversized "big" envelope, delivers "small1" and "small2", leaves "big" for direct TCP.
+        let got = mail.take_legacy_for_onion(&pid.to_string(), ONION_DELIVER_MAX_JSON_BYTES, now);
+        let ids: Vec<&str> = got.iter().map(|e| e.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["small1", "small2"]);
+
+        let left = mail.take_legacy(&pid.to_string(), DELIVER_BATCH_PLAIN_BYTES, now);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].message_id, "big");
     }
 }
 
