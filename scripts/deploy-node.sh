@@ -273,7 +273,7 @@ fi
 # Юнит запускает свой путь (/usr/bin/...), а не target/release — без замены
 # файла рестарт поднял бы старый бинарник.
 if [ "$SYSTEMD" = "1" ]; then
-    EXEC_START="$(systemctl show -p ExecStart --value "$UNIT" 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n1)"
+    EXEC_START="$(systemctl show -p ExecStart --value "$UNIT" 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n1 || true)"
     if [ -n "$EXEC_START" ] && [ "$EXEC_START" != "$NODE_BIN" ]; then
         if [ "${INSTALL_BIN:-0}" = "1" ]; then
             log "заменяю $EXEC_START (бэкап: $EXEC_START.bak)"
@@ -294,7 +294,8 @@ find_running() {
         pid="${dir#/proc/}"
         [ "$pid" = "$$" ] && continue
         [ "$pid" = "$PPID" ] && continue
-        cmd="$(tr '\0' ' ' <"$dir/cmdline" 2>/dev/null || true)"
+        [ -r "$dir/cmdline" ] || continue
+        cmd="$({ tr '\0' ' ' <"$dir/cmdline"; } 2>/dev/null || true)"
         case "$cmd" in
             *deploy-node.sh*) continue ;;
             *"$NODE_NAME"*) echo "$pid" ;;
@@ -466,7 +467,7 @@ if [ -n "$JOIN_SEED" ]; then
     fi
 fi
 
-PEER_ID="$(printf '%s\n' "$START_LOG" | grep -oE '12D3Koo[A-Za-z0-9]+' | head -n1)"
+PEER_ID="$(printf '%s\n' "$START_LOG" | grep -oE '12D3Koo[A-Za-z0-9]+' | head -n1 || true)"
 EXPECTED_PEER_ID="${EXPECTED_PEER_ID:-}"
 if [ -z "$PEER_ID" ]; then
     warn "PeerId в логе не найден — нода может быть ещё не готова"
