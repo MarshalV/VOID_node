@@ -389,6 +389,47 @@ fn external_addr_from_observed(observed: &Multiaddr, libp2p_port: u16) -> Option
     format!("{ip_part}/tcp/{libp2p_port}").parse().ok()
 }
 
+fn addr_is_loopback(ma: &Multiaddr) -> bool {
+    ma.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_loopback(),
+        Protocol::Ip6(ip) => ip.is_loopback(),
+        _ => false,
+    })
+}
+
+fn normalize_onion_peer_addr(mut addr: Multiaddr, peer: PeerId) -> Option<Multiaddr> {
+    if addr_is_unspecified(&addr)
+        || addr_is_loopback(&addr)
+        || addr_is_quic(&addr)
+        || addr.to_string().contains("p2p-circuit")
+    {
+        return None;
+    }
+    if !addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
+        addr.push(Protocol::P2p(peer));
+    }
+    Some(addr)
+}
+
+/// Derive a peer's public TCP multiaddr from an established TCP or QUIC remote address
+/// (useful when the peer sits behind cloud NAT and only reports private `listen_addrs`).
+fn public_tcp_from_remote(remote: &Multiaddr, tcp_port: u16) -> Option<Multiaddr> {
+    if tcp_port == 0 {
+        return None;
+    }
+    let ip_part = remote.iter().find_map(|p| match p {
+        Protocol::Ip4(v4) => Some(format!("/ip4/{v4}")),
+        Protocol::Ip6(v6) => Some(format!("/ip6/{v6}")),
+        _ => None,
+    })?;
+    let ma: Multiaddr = format!("{ip_part}/tcp/{tcp_port}").parse().ok()?;
+    if addr_is_public_routable(&ma) {
+        Some(ma)
+    } else {
+        None
+    }
+}
+
 fn remember_onion_peer(
     dir: &mut HashMap<PeerId, OnionPeer>,
     peer: PeerId,
@@ -418,8 +459,17 @@ fn remember_onion_peer(
     if learned.sig.is_some() {
         slot.sig = learned.sig;
     }
-    for addr in addrs {
-        if addr_is_unspecified(&addr) || addr_is_quic(&addr) {
+    let normalized: Vec<Multiaddr> = addrs
+        .into_iter()
+        .filter_map(|a| normalize_onion_peer_addr(a, peer))
+        .collect();
+    let has_public = normalized.iter().any(addr_is_public_routable)
+        || slot.addrs.iter().any(addr_is_public_routable);
+    if has_public {
+        slot.addrs.retain(addr_is_public_routable);
+    }
+    for addr in normalized {
+        if has_public && !addr_is_public_routable(&addr) {
             continue;
         }
         if !slot.addrs.contains(&addr) {
@@ -509,10 +559,16 @@ fn onion_directory_packet(
         let Some(sig) = peer.sig.as_ref() else {
             continue;
         };
+        let peer_addrs: Vec<String> = peer
+            .addrs
+            .iter()
+            .filter_map(|a| normalize_onion_peer_addr(a.clone(), *pid))
+            .map(|a| a.to_string())
+            .collect();
         hints.push(OnionHopHint {
             peer_id: pid.to_string(),
             pk_hex: crate::onion::hex32(&peer.pk),
-            addrs: peer.addrs.iter().map(|a| a.to_string()).collect(),
+            addrs: peer_addrs,
             sig_hex: crate::onion::hex_bytes(sig),
             epoch: peer.epoch,
             not_after: peer.not_after,
@@ -1583,6 +1639,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut onion_v2_seen = void_onion::OnionReplay::new();
     let mut listen_addrs: Vec<Multiaddr> = Vec::new();
     let mut onion_gossiped: HashSet<PeerId> = HashSet::new();
+    let mut peer_remote_addrs: HashMap<PeerId, Multiaddr> = HashMap::new();
     tracing::info!("offline relay mailbox: {} slots on disk", relay_mail.slot_count());
 
     loop {
@@ -1697,7 +1754,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         }
                         tracing::info!(%address, "listening");
                     }
-                    SwarmEvent::ConnectionEstablished { .. } => {
+                    SwarmEvent::ConnectionEstablished {
+                        peer_id, endpoint, ..
+                    } => {
+                        let remote = endpoint.get_remote_address().clone();
+                        let replace = peer_remote_addrs
+                            .get(&peer_id)
+                            .is_none_or(|prev| {
+                                !addr_is_public_routable(prev) && addr_is_public_routable(&remote)
+                            });
+                        if replace {
+                            peer_remote_addrs.insert(peer_id, remote);
+                        }
                         tracing::debug!("connection established");
                     }
                     SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
@@ -1706,6 +1774,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                             onion_gossiped.remove(&peer_id);
                             identified.remove(&peer_id);
                             cbor_peers.remove(&peer_id);
+                            peer_remote_addrs.remove(&peer_id);
                         }
                     }
                     SwarmEvent::Behaviour(BootBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
@@ -1755,6 +1824,23 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                                 });
                             let learned_epoch = if sig2.is_some() { epoch } else { 0 };
                             let is_new = !onion_dir.contains_key(&peer_id);
+                            let mut peer_addrs = listen_copy;
+                            let has_public_tcp = peer_addrs
+                                .iter()
+                                .any(|a| !addr_is_quic(a) && addr_is_public_routable(a));
+                            if !has_public_tcp {
+                                let peer_tcp_port = peer_addrs
+                                    .iter()
+                                    .find_map(tcp_port_from_multiaddr)
+                                    .unwrap_or(4001);
+                                if let Some(remote) = peer_remote_addrs.get(&peer_id) {
+                                    if let Some(pub_tcp) =
+                                        public_tcp_from_remote(remote, peer_tcp_port)
+                                    {
+                                        peer_addrs.push(pub_tcp);
+                                    }
+                                }
+                            }
                             remember_onion_peer(
                                 &mut onion_dir,
                                 peer_id,
@@ -1766,7 +1852,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                                     operator,
                                     sig2,
                                 },
-                                listen_copy,
+                                peer_addrs,
                             );
                             tracing::debug!("onion: learned hop key");
                             if is_new {
@@ -1992,5 +2078,64 @@ mod node_net_tests {
             parse_join_seed_env("seed.example.com"),
             "seed.example.com"
         );
+    }
+
+    #[test]
+    fn remember_onion_peer_appends_p2p_and_prefers_public_addrs() {
+        let local = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
+        let peer_kp = libp2p::identity::Keypair::generate_ed25519();
+        let peer = PeerId::from(peer_kp.public());
+        let pk = [7u8; 32];
+        let sig = crate::onion::sign_onion_pk(&peer_kp, peer, &pk).unwrap();
+        let mut dir = HashMap::new();
+        remember_onion_peer(
+            &mut dir,
+            peer,
+            LearnedHop {
+                pk,
+                sig: Some(sig),
+                epoch: 0,
+                not_after: 0,
+                operator: String::new(),
+                sig2: None,
+            },
+            [
+                "/ip4/127.0.0.1/tcp/4001".parse().unwrap(),
+                "/ip4/10.0.0.5/tcp/4001".parse().unwrap(),
+                "/ip4/194.87.52.4/udp/4001/quic-v1".parse().unwrap(),
+                "/ip4/194.87.52.4/tcp/4001".parse().unwrap(),
+            ],
+        );
+        let entry = dir.get(&peer).expect("peer stored");
+        assert_eq!(entry.addrs.len(), 1);
+        assert_eq!(
+            entry.addrs[0].to_string(),
+            format!("/ip4/194.87.52.4/tcp/4001/p2p/{peer}")
+        );
+
+        let pkt = onion_directory_packet(local, [1u8; 32], &[], 0, 0, "", &[], &[], &dir);
+        let V1Packet::BootstrapGossip { addrs, onion_keys } = pkt else {
+            panic!("expected BootstrapGossip");
+        };
+        let hint = onion_keys
+            .iter()
+            .find(|h| h.peer_id == peer.to_string())
+            .expect("neighbor hint");
+        assert_eq!(
+            hint.addrs,
+            vec![format!("/ip4/194.87.52.4/tcp/4001/p2p/{peer}")]
+        );
+        assert!(addrs.contains(&format!("/ip4/194.87.52.4/tcp/4001/p2p/{peer}")));
+    }
+
+    #[test]
+    fn public_tcp_from_remote_handles_quic_and_skips_private() {
+        let quic: Multiaddr = "/ip4/194.87.52.4/udp/46173/quic-v1".parse().unwrap();
+        assert_eq!(
+            public_tcp_from_remote(&quic, 4001).unwrap().to_string(),
+            "/ip4/194.87.52.4/tcp/4001"
+        );
+        let lan: Multiaddr = "/ip4/192.168.1.10/udp/46173/quic-v1".parse().unwrap();
+        assert!(public_tcp_from_remote(&lan, 4001).is_none());
     }
 }
