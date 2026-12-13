@@ -427,7 +427,7 @@ else
     [ -f "$LOG_FILE" ] && mv -f "$LOG_FILE" "$LOG_FILE.1"
     log "старт: $NODE_BIN (cwd $DATA_DIR, RUST_LOG=$RUST_LOG, VOID_LANG=$VOID_LANG, VOID_JOIN_SEED=${JOIN_SEED:-<isolated>})"
     (
-        cd "$DATA_DIR" && \
+        cd "$DATA_DIR" || exit 1
         RUST_LOG="$RUST_LOG" \
         VOID_LANG="$VOID_LANG" \
         VOID_JOIN_SEED="$JOIN_SEED" \
