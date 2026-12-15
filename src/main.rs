@@ -436,7 +436,8 @@ fn remember_onion_peer(
     peer: PeerId,
     learned: LearnedHop,
     addrs: impl IntoIterator<Item = Multiaddr>,
-) {
+) -> bool {
+    let mut changed = !dir.contains_key(&peer);
     let slot = dir.entry(peer).or_insert(OnionPeer {
         pk: learned.pk,
         addrs: Vec::new(),
@@ -448,6 +449,14 @@ fn remember_onion_peer(
     });
     if learned.epoch > 0 && learned.sig2.is_some() {
         if learned.epoch >= slot.epoch {
+            if slot.pk != learned.pk
+                || slot.epoch != learned.epoch
+                || slot.not_after != learned.not_after
+                || slot.operator != learned.operator
+                || slot.sig2 != learned.sig2
+            {
+                changed = true;
+            }
             slot.pk = learned.pk;
             slot.epoch = learned.epoch;
             slot.not_after = learned.not_after;
@@ -455,10 +464,14 @@ fn remember_onion_peer(
             slot.sig2 = learned.sig2;
         }
     } else if slot.epoch == 0 || slot.pk == learned.pk {
+        if slot.pk != learned.pk {
+            changed = true;
+        }
         slot.pk = learned.pk;
     }
-    if learned.sig.is_some() {
+    if learned.sig.is_some() && slot.sig != learned.sig {
         slot.sig = learned.sig;
+        changed = true;
     }
     let normalized: Vec<Multiaddr> = addrs
         .into_iter()
@@ -467,7 +480,11 @@ fn remember_onion_peer(
     let has_public = normalized.iter().any(addr_is_public_routable)
         || slot.addrs.iter().any(addr_is_public_routable);
     if has_public {
+        let before = slot.addrs.len();
         slot.addrs.retain(addr_is_public_routable);
+        if slot.addrs.len() != before {
+            changed = true;
+        }
     }
     for addr in normalized {
         if has_public && !addr_is_public_routable(&addr) {
@@ -475,8 +492,10 @@ fn remember_onion_peer(
         }
         if !slot.addrs.contains(&addr) {
             slot.addrs.push(addr);
+            changed = true;
         }
     }
+    changed
 }
 
 fn advertised_self_addrs(
@@ -939,6 +958,7 @@ fn onion_try_forward(
     _self_addrs: &[Multiaddr],
     pending: &mut HashMap<PeerId, Vec<V1Packet>>,
     identified: &std::collections::HashSet<PeerId>,
+    identify_sent: &std::collections::HashSet<PeerId>,
     from: PeerId,
     rate: &mut ForwardRateLimit,
     cbor_peers: &HashSet<PeerId>,
@@ -948,7 +968,10 @@ fn onion_try_forward(
         tracing::debug!("onion: skip forward to self");
         return;
     }
-    if swarm.is_connected(&next) && identified.contains(&next) {
+    if swarm.is_connected(&next)
+        && identified.contains(&next)
+        && identify_sent.contains(&next)
+    {
         if count_rate && !rate.allow(from) {
             tracing::debug!("onion: forward rate");
             return;
@@ -1127,6 +1150,7 @@ async fn dispatch_onion(
     onion_dir: &mut HashMap<PeerId, OnionPeer>,
     pending_onion: &mut HashMap<PeerId, Vec<V1Packet>>,
     identified: &HashSet<PeerId>,
+    identify_sent: &HashSet<PeerId>,
     forward_rate: &mut ForwardRateLimit,
     cbor_peers: &HashSet<PeerId>,
     relay_mail: &mut RelayMailbox,
@@ -1175,6 +1199,7 @@ async fn dispatch_onion(
                                         &self_addrs,
                                         pending_onion,
                                         identified,
+                                        identify_sent,
                                         peer,
                                         forward_rate,
                                         cbor_peers,
@@ -1222,6 +1247,7 @@ async fn dispatch_onion(
                                         &self_addrs,
                                         pending_onion,
                                         identified,
+                                        identify_sent,
                                         peer,
                                         forward_rate,
                                         cbor_peers,
@@ -1251,6 +1277,7 @@ async fn dispatch_onion(
                                                 &self_addrs,
                                                 pending_onion,
                                                 identified,
+                                                identify_sent,
                                                 peer,
                                                 forward_rate,
                                                 cbor_peers,
@@ -1270,6 +1297,7 @@ async fn dispatch_onion(
                                             &self_addrs,
                                             pending_onion,
                                             identified,
+                                            identify_sent,
                                             peer,
                                             forward_rate,
                                             cbor_peers,
@@ -1670,6 +1698,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let mut prekeys = PrekeyDir::load(&prekey_key);
     let mut identified: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
+    let mut identify_sent: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
     let mut cbor_peers: HashSet<PeerId> = HashSet::new();
     let mut forward_rate = ForwardRateLimit {
         by_prev: HashMap::new(),
@@ -1833,6 +1862,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         if num_established == 0 {
                             onion_gossiped.remove(&peer_id);
                             identified.remove(&peer_id);
+                            identify_sent.remove(&peer_id);
                             cbor_peers.remove(&peer_id);
                             peer_remote_addrs.remove(&peer_id);
                         }
@@ -1851,7 +1881,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         if crate::onion::agent_announces_cbor(&info.agent_version) {
                             cbor_peers.insert(peer_id);
                         }
-                        flush_pending_onion(&mut swarm, &mut pending_onion, peer_id, &cbor_peers);
+                        if identify_sent.contains(&peer_id) {
+                            flush_pending_onion(&mut swarm, &mut pending_onion, peer_id, &cbor_peers);
+                        }
                         let listen_copy = info.listen_addrs.clone();
                         for addr in info.listen_addrs {
                             if !addr_is_quic(&addr) && addr_is_public_routable(&addr) {
@@ -1883,7 +1915,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                                         )
                                 });
                             let learned_epoch = if sig2.is_some() { epoch } else { 0 };
-                            let is_new = !onion_dir.contains_key(&peer_id);
                             let mut peer_addrs = listen_copy;
                             let has_public_tcp = peer_addrs
                                 .iter()
@@ -1901,7 +1932,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                                     }
                                 }
                             }
-                            remember_onion_peer(
+                            let dir_changed = remember_onion_peer(
                                 &mut onion_dir,
                                 peer_id,
                                 LearnedHop {
@@ -1915,7 +1946,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                                 peer_addrs,
                             );
                             tracing::debug!("onion: learned hop key");
-                            if is_new {
+                            if dir_changed {
                                 let reach = reconnect_state.reach.read().await;
                                 let self_addrs = advertised_self_addrs(
                                     &listen_addrs,
@@ -1970,8 +2001,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                             let _ = rr_send(&mut swarm, &peer_id, packet, &cbor_peers);
                         }
                     }
-                    SwarmEvent::Behaviour(BootBehaviourEvent::Identify(identify::Event::Sent { .. })) => {
+                    SwarmEvent::Behaviour(BootBehaviourEvent::Identify(identify::Event::Sent { peer_id, .. })) => {
                         tracing::debug!("identify sent");
+                        identify_sent.insert(peer_id);
+                        if identified.contains(&peer_id) {
+                            flush_pending_onion(&mut swarm, &mut pending_onion, peer_id, &cbor_peers);
+                        }
                     }
                     SwarmEvent::Behaviour(BootBehaviourEvent::Identify(identify::Event::Error { .. })) => {
                         tracing::debug!("identify error");
@@ -2042,6 +2077,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                                         &mut onion_dir,
                                         &mut pending_onion,
                                         &identified,
+                                        &identify_sent,
                                         &mut forward_rate,
                                         &cbor_peers,
                                         &mut relay_mail,
