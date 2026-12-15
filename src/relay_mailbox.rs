@@ -39,8 +39,8 @@ const MAX_LEGACY_BYTES: usize = 32 * 1024 * 1024;
 /// Batch size for a deliver frame (JSON expands).
 pub(crate) const DELIVER_BATCH_PLAIN_BYTES: usize = 512 * 1024;
 /// Max JSON payload size for an onion-routed `OfflineMailboxDeliver` response
-/// so it always fits inside the 64 KiB `void-onion` v2 cell bucket.
-pub(crate) const ONION_DELIVER_MAX_JSON_BYTES: usize = 58 * 1024;
+/// so it always fits inside the 64 KiB `void-onion` v2 cell bucket (~65073 B max JSON).
+pub(crate) const ONION_DELIVER_MAX_JSON_BYTES: usize = 62 * 1024;
 const MAILBOX_QUERY_PREFIX: &[u8] = b"VOID_MAILBOX_QUERY_v1";
 const MAX_OWNER_PK: usize = 4096;
 const MAX_SIG: usize = 256;
