@@ -567,6 +567,8 @@ impl RelayMailbox {
     }
 
     /// Take as many legacy envelopes as fit inside `max_json_bytes` for an onion reply.
+    /// Small envelopes (text/control/metadata <= 12 KiB JSON) are packed BEFORE bulk
+    /// file/voice chunks so chat messages never wait behind dozens of 48 KiB chunks.
     /// Individual envelopes that alone exceed `max_json_bytes` are skipped (left for direct fetch)
     /// so they never head-of-line block smaller messages behind them.
     pub(crate) fn take_legacy_for_onion(
@@ -575,29 +577,48 @@ impl RelayMailbox {
         max_json_bytes: usize,
         now: u64,
     ) -> Vec<OfflineEnvelope> {
+        const SMALL_ENV_JSON_BYTES: usize = 12 * 1024;
         let id = self.legacy_slot(recipient);
         let Some(slot) = self.legacy.get_mut(&id) else {
             return Vec::new();
         };
         slot.retain(|s| now.saturating_sub(s.stored_at) < LEGACY_TTL_SECS);
+        let items: Vec<(StoredEnvelope, usize)> = slot
+            .drain(..)
+            .map(|stored| {
+                let item_json = serde_json::to_vec(&stored.env)
+                    .map(|v| v.len() + 1)
+                    .unwrap_or(usize::MAX);
+                (stored, item_json)
+            })
+            .collect();
         let mut out = Vec::new();
-        let mut remaining = Vec::with_capacity(slot.len());
+        let mut deferred = Vec::with_capacity(items.len());
+        let mut remaining = Vec::with_capacity(items.len());
         let mut approx_json = 64usize; // {"OfflineMailboxDeliver":{"envelopes":[]}}
-        for stored in slot.drain(..) {
-            let item_json = serde_json::to_vec(&stored.env)
-                .map(|v| v.len() + 1)
-                .unwrap_or(usize::MAX);
+        // Pass 1: pack small envelopes (text/dm/group/meta) first.
+        for (stored, item_json) in items {
             if item_json + 64 > max_json_bytes {
-                // Too big for 64 KiB onion reply cell: keep in slot for direct TCP fetch.
                 remaining.push(stored);
                 continue;
             }
-            if !out.is_empty() && approx_json.saturating_add(item_json) > max_json_bytes {
-                remaining.push(stored);
-                continue;
+            if item_json <= SMALL_ENV_JSON_BYTES
+                && (out.is_empty() || approx_json.saturating_add(item_json) <= max_json_bytes)
+            {
+                approx_json = approx_json.saturating_add(item_json);
+                out.push(stored.env);
+            } else {
+                deferred.push((stored, item_json));
             }
-            approx_json = approx_json.saturating_add(item_json);
-            out.push(stored.env);
+        }
+        // Pass 2: fill any remaining budget with larger envelopes (file/voice chunks).
+        for (stored, item_json) in deferred {
+            if out.is_empty() || approx_json.saturating_add(item_json) <= max_json_bytes {
+                approx_json = approx_json.saturating_add(item_json);
+                out.push(stored.env);
+            } else {
+                remaining.push(stored);
+            }
         }
         *slot = remaining;
         if slot.is_empty() {
@@ -964,6 +985,32 @@ mod tests {
         let left = mail.take_legacy(&pid.to_string(), DELIVER_BATCH_PLAIN_BYTES, now);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].message_id, "big");
+    }
+
+    #[test]
+    fn legacy_onion_prioritizes_small_text_ahead_of_bulk_chunks() {
+        let now = 3_000u64;
+        let pid = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let mut mail = RelayMailbox::empty(None);
+
+        let mut chunk1 = env("chunk1");
+        chunk1.ct = vec![120u8; 13 * 1024]; // ~52 KiB JSON (fits 62 KiB alone)
+        let mut chunk2 = env("chunk2");
+        chunk2.ct = vec![120u8; 13 * 1024];
+        let text = env("text_msg"); // < 1 KiB JSON, queued BEHIND the chunks
+
+        assert!(mail.accept_legacy(&pid.to_string(), vec![chunk1, chunk2, text], now));
+
+        let batch1 = mail.take_legacy_for_onion(&pid.to_string(), ONION_DELIVER_MAX_JSON_BYTES, now);
+        let ids1: Vec<&str> = batch1.iter().map(|e| e.message_id.as_str()).collect();
+        assert_eq!(ids1[0], "text_msg", "small text must be delivered first");
+        assert!(ids1.contains(&"chunk1"), "remaining budget packs chunk1 alongside text");
+
+        let batch2 = mail.take_legacy_for_onion(&pid.to_string(), ONION_DELIVER_MAX_JSON_BYTES, now);
+        let ids2: Vec<&str> = batch2.iter().map(|e| e.message_id.as_str()).collect();
+        assert_eq!(ids2, vec!["chunk2"]);
     }
 }
 
